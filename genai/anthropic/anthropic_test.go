@@ -129,3 +129,20 @@ func TestBuildMessageParams_ToolChoice(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertResponse_ModelVersionAndCapabilities(t *testing.T) {
+	m := &Model{modelName: "qwen3.8-flash"}
+	if got := m.Capabilities(); got != (model.Capabilities{}) {
+		t.Fatalf("Capabilities() = %+v, want zero value", got)
+	}
+	resp, err := m.convertResponse(&anthropic.Message{
+		Model:      anthropic.Model("qwen3.8-flash"),
+		StopReason: anthropic.StopReasonEndTurn,
+	})
+	if err != nil {
+		t.Fatalf("convertResponse() error = %v", err)
+	}
+	if resp.ModelVersion != "qwen3.8-flash" {
+		t.Fatalf("ModelVersion = %q, want %q", resp.ModelVersion, "qwen3.8-flash")
+	}
+}

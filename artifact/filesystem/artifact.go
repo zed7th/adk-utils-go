@@ -91,7 +91,7 @@ func (s *FilesystemService) Save(_ context.Context, req *artifact.SaveRequest) (
 		return nil, fmt.Errorf("failed to create artifact directory: %w", err)
 	}
 
-	nextVersion := int64(1)
+	nextVersion := int64(0)
 	if latest, err := s.latestVersion(dir); err == nil {
 		nextVersion = latest + 1
 	}
@@ -118,8 +118,10 @@ func (s *FilesystemService) Load(_ context.Context, req *artifact.LoadRequest) (
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	version := req.Version
-	if version <= 0 {
+	var version int64
+	if req.Version != nil {
+		version = *req.Version
+	} else {
 		dir := s.artifactDir(req.AppName, req.UserID, req.SessionID, req.FileName)
 		latest, err := s.latestVersion(dir)
 		if err != nil {
@@ -154,8 +156,8 @@ func (s *FilesystemService) Delete(_ context.Context, req *artifact.DeleteReques
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if req.Version != 0 {
-		path := s.versionPath(req.AppName, req.UserID, req.SessionID, req.FileName, req.Version)
+	if req.Version != nil {
+		path := s.versionPath(req.AppName, req.UserID, req.SessionID, req.FileName, *req.Version)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to delete artifact version: %w", err)
 		}
@@ -223,8 +225,10 @@ func (s *FilesystemService) GetArtifactVersion(_ context.Context, req *artifact.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	version := req.Version
-	if version <= 0 {
+	var version int64
+	if req.Version != nil {
+		version = *req.Version
+	} else {
 		dir := s.artifactDir(req.AppName, req.UserID, req.SessionID, req.FileName)
 		latest, err := s.latestVersion(dir)
 		if err != nil {

@@ -15,7 +15,7 @@ A Go library providing utilities for Google's Agent Development Kit (ADK). This 
 
 **Module**: `github.com/zed7th/adk-utils-go` (see `go.mod`)  
 **Go Version**: 1.27.3+  
-**ADK Version**: v2.7.1 (`google.golang.org/adk/v2`)
+**ADK Version**: v2.9.0 (`google.golang.org/adk/v2`)
 
 ### Key Dependencies
 

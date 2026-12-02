@@ -152,6 +152,11 @@ func (m *Model) Name() string {
 	return m.modelName
 }
 
+// Capabilities 声明模型可选能力（保持保守零值）。
+func (m *Model) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 // GenerateContent sends a request to the LLM and returns responses.
 // Set stream=true for streaming responses, false for a single response.
 func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
@@ -441,10 +446,12 @@ func (a *streamAccumulator) fallbackResponse(resp *responses.Response, origin st
 			return r
 		}
 	}
-	return a.finalResponse(
+	res := a.finalResponse(
 		convertStatus(resp.Status, resp.IncompleteDetails),
 		convertUsageMetadata(resp.Usage),
 	)
+	res.ModelVersion = string(resp.Model)
+	return res
 }
 
 // uncoveredBuckets turns delta buckets whose item never produced a done
@@ -1179,6 +1186,7 @@ func convertResponse(resp *responses.Response, origin string) (*model.LLMRespons
 		Content:       content,
 		UsageMetadata: convertUsageMetadata(resp.Usage),
 		FinishReason:  convertStatus(resp.Status, resp.IncompleteDetails),
+		ModelVersion:  string(resp.Model),
 		TurnComplete:  true,
 	}, nil
 }

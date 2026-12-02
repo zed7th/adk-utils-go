@@ -189,6 +189,11 @@ func (m *Model) Name() string {
 	return m.modelName
 }
 
+// Capabilities 声明模型可选能力（保持保守零值，避免与工具同时下发原生 ResponseSchema）。
+func (m *Model) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 // GenerateContent sends the request to Anthropic and returns responses (streaming or single).
 func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	if stream {
@@ -630,6 +635,7 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 		Content:       content,
 		UsageMetadata: usageMetadata,
 		FinishReason:  convertStopReason(resp.StopReason),
+		ModelVersion:  string(resp.Model),
 		TurnComplete:  true,
 	}, nil
 }

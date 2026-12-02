@@ -171,18 +171,20 @@ func (s *RedisSessionService) Get(ctx context.Context, req *session.GetRequest) 
 	}
 
 	eventsKey := s.eventsKey(req.AppName, req.UserID, req.SessionID)
-	eventData, err := s.client.LRange(ctx, eventsKey, 0, -1).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return nil, fmt.Errorf("failed to get events: %w", err)
-	}
-
 	var events []*session.Event
-	for _, ed := range eventData {
-		var evt session.Event
-		if err := json.Unmarshal([]byte(ed), &evt); err != nil {
-			continue
+	if !req.ExcludeEvents {
+		eventData, err := s.client.LRange(ctx, eventsKey, 0, -1).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("failed to get events: %w", err)
 		}
-		events = append(events, &evt)
+
+		for _, ed := range eventData {
+			var evt session.Event
+			if err := json.Unmarshal([]byte(ed), &evt); err != nil {
+				continue
+			}
+			events = append(events, &evt)
+		}
 	}
 
 	if req.NumRecentEvents > 0 && len(events) > req.NumRecentEvents {

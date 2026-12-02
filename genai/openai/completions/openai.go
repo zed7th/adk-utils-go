@@ -203,6 +203,11 @@ func (m *Model) Name() string {
 	return m.modelName
 }
 
+// Capabilities 声明模型可选能力（保持保守零值）。
+func (m *Model) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 // GenerateContent sends a request to the LLM and returns responses.
 // Set stream=true for streaming responses, false for a single response.
 func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
@@ -360,6 +365,7 @@ func (m *Model) buildStreamFinalResponse(acc *openai.ChatCompletionAccumulator, 
 		Content:       content,
 		UsageMetadata: m.decodeUsageMetadata(acc.Usage),
 		FinishReason:  finishReason,
+		ModelVersion:  acc.Model,
 		Partial:       false,
 		TurnComplete:  true,
 	}
@@ -748,6 +754,7 @@ func (m *Model) convertResponse(resp *openai.ChatCompletion) (*model.LLMResponse
 		Content:       content,
 		UsageMetadata: m.decodeUsageMetadata(resp.Usage),
 		FinishReason:  convertFinishReason(string(choice.FinishReason)),
+		ModelVersion:  resp.Model,
 		TurnComplete:  true,
 	}, nil
 }

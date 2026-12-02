@@ -35,8 +35,8 @@ func TestSaveAndLoadText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save failed: %v", err)
 	}
-	if saveResp.Version != 1 {
-		t.Fatalf("expected version 1, got %d", saveResp.Version)
+	if saveResp.Version != 0 {
+		t.Fatalf("expected version 0, got %d", saveResp.Version)
 	}
 
 	loadResp, err := svc.Load(ctx, &artifact.LoadRequest{
@@ -100,7 +100,7 @@ func TestVersioning(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
 
-	for i := 1; i <= 3; i++ {
+	for i := range 3 {
 		resp, err := svc.Save(ctx, &artifact.SaveRequest{
 			AppName:   "app1",
 			UserID:    "user1",
@@ -125,22 +125,23 @@ func TestVersioning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load latest failed: %v", err)
 	}
-	if loadResp.Part.Text != "version 3" {
-		t.Fatalf("expected 'version 3', got %q", loadResp.Part.Text)
+	if loadResp.Part.Text != "version 2" {
+		t.Fatalf("expected 'version 2', got %q", loadResp.Part.Text)
 	}
 
+	v0 := int64(0)
 	loadResp, err = svc.Load(ctx, &artifact.LoadRequest{
 		AppName:   "app1",
 		UserID:    "user1",
 		SessionID: "sess1",
 		FileName:  "doc.txt",
-		Version:   1,
+		Version:   &v0,
 	})
 	if err != nil {
-		t.Fatalf("load version 1 failed: %v", err)
+		t.Fatalf("load version 0 failed: %v", err)
 	}
-	if loadResp.Part.Text != "version 1" {
-		t.Fatalf("expected 'version 1', got %q", loadResp.Part.Text)
+	if loadResp.Part.Text != "version 0" {
+		t.Fatalf("expected 'version 0', got %q", loadResp.Part.Text)
 	}
 }
 
@@ -173,8 +174,8 @@ func TestVersionsList(t *testing.T) {
 	if len(versResp.Versions) != 3 {
 		t.Fatalf("expected 3 versions, got %d", len(versResp.Versions))
 	}
-	if versResp.Versions[0] != 3 {
-		t.Fatalf("expected newest first (3), got %d", versResp.Versions[0])
+	if versResp.Versions[0] != 2 {
+		t.Fatalf("expected newest first (2), got %d", versResp.Versions[0])
 	}
 }
 
@@ -260,15 +261,16 @@ func TestDeleteSingleVersion(t *testing.T) {
 		})
 	}
 
+	v1 := int64(1)
 	err := svc.Delete(ctx, &artifact.DeleteRequest{
 		AppName:   "app1",
 		UserID:    "user1",
 		SessionID: "sess1",
 		FileName:  "doc.txt",
-		Version:   2,
+		Version:   &v1,
 	})
 	if err != nil {
-		t.Fatalf("delete version 2 failed: %v", err)
+		t.Fatalf("delete version 1 failed: %v", err)
 	}
 
 	versResp, err := svc.Versions(ctx, &artifact.VersionsRequest{

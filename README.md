@@ -560,7 +560,7 @@ go run ./examples/openai-client
 ## Requirements
 
 - Go 1.27.3+
-- [Google ADK](https://google.github.io/adk-docs/) v2.7.1+
+- [Google ADK](https://google.github.io/adk-docs/) v2.9.0+
 
 ## License
 
