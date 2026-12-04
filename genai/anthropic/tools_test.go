@@ -4,6 +4,8 @@
 package anthropic
 
 import (
+	"bytes"
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -204,8 +206,8 @@ func TestLowercaseTypes(t *testing.T) {
 	}
 }
 
-// 根级除 type、properties、required 外的关键字进 ExtraFields 原样透传,$defs 里的类型同样小写化;
-// 转换在副本上做,调用方传入的 map 不被改写。
+// 根级除 type、properties、required 外的关键字须随整张 schema 原样透传,$defs 里的类型同样小写化;
+// 多次序列化结果必须逐字节一致,且转换在副本上做,调用方传入的 map 不被改写。
 func TestConvertTools_ForwardsRootKeywordsWithoutMutatingInput(t *testing.T) {
 	m := &Model{modelName: "test-model"}
 	params := map[string]any{
@@ -228,14 +230,35 @@ func TestConvertTools_ForwardsRootKeywordsWithoutMutatingInput(t *testing.T) {
 		t.Fatalf("convertTools error: %v", err)
 	}
 
-	extra := got[0].OfTool.InputSchema.ExtraFields
+	raw, err := json.Marshal(got[0].OfTool.InputSchema)
+	if err != nil {
+		t.Fatalf("marshal InputSchema error: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal InputSchema error: %v", err)
+	}
 	want := map[string]any{
+		"type":                 "object",
 		"description":          "Compose sections.",
 		"additionalProperties": false,
-		"$defs":                map[string]any{"section": map[string]any{"type": "object"}},
+		"properties": map[string]any{
+			"sections": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/section"}},
+		},
+		"$defs": map[string]any{"section": map[string]any{"type": "object"}},
 	}
-	if !reflect.DeepEqual(extra, want) {
-		t.Errorf("ExtraFields:\n got = %#v\nwant = %#v", extra, want)
+	if !reflect.DeepEqual(decoded, want) {
+		t.Errorf("marshaled InputSchema:\n got = %#v\nwant = %#v", decoded, want)
+	}
+
+	for i := range 50 {
+		again, err := json.Marshal(got[0].OfTool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal #%d error: %v", i, err)
+		}
+		if !bytes.Equal(again, raw) {
+			t.Fatalf("InputSchema marshal #%d drifted:\nfirst = %s\n  got = %s", i, raw, again)
+		}
 	}
 
 	if params["type"] != "OBJECT" {

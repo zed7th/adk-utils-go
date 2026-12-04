@@ -363,10 +363,13 @@ consumers.
 requires it). `buildMessageParams` defaults `MaxTokens` to 4096 when the caller
 doesn't set `MaxOutputTokens` (Anthropic requires a non-zero `max_tokens`).
 
-schema 的根级关键字除 `type`、`properties`、`required` 外一律经 `ExtraFields` 原样透传
-(`$defs`、`additionalProperties`、根级 `description` 等):`properties` 里的 `$ref` 指向根级
-`$defs`,只拷 `properties` 会让引用悬空。转换在 JSON 往返得到的副本上做,类型小写化不改写调用方的
-声明(同一份声明会被并发请求共用)。
+schema 的根级关键字(`type`、`properties`、`required` 以及 `$defs`、`additionalProperties`、根级
+`description` 等)一律通过 `param.Override[anthropic.ToolInputSchemaParam](schemaMap)` 整张交由标准
+`encoding/json` 按键名排序序列化,不再写入 `InputSchema.ExtraFields`:`properties` 里的 `$ref` 指向
+根级 `$defs`,必须原样保留;而 SDK 的 `MarshalWithExtras` 直接无序遍历 `ExtraFields` map 并用
+`sjson` 拼接,多个扩展键时每次序列化产出随机键序,会持续击穿整段 tools 前缀的 prompt cache。转换在
+JSON 往返得到的独立副本上做,类型小写化不改写调用方的声明(同一份声明会被并发请求共用),同时保留
+`Type`/`Properties`/`Required` 字段赋值以兼容直读访问。
 
 ### A7 - Role mapping: unknown roles fall back to `user`
 

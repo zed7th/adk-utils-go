@@ -4,6 +4,7 @@
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -28,8 +29,8 @@ func captureBody(t *testing.T, cfg Config) map[string]any {
 	})
 }
 
-// captureRequestBody 同 captureBody,发送调用方给的请求。
-func captureRequestBody(t *testing.T, cfg Config, req *model.LLMRequest) map[string]any {
+// captureRequestRawBody 同 captureBody,返回底层 HTTP 请求发出的原始字节。
+func captureRequestRawBody(t *testing.T, cfg Config, req *model.LLMRequest) []byte {
 	t.Helper()
 
 	var captured []byte
@@ -57,6 +58,14 @@ func captureRequestBody(t *testing.T, cfg Config, req *model.LLMRequest) map[str
 	if len(captured) == 0 {
 		t.Fatalf("server captured no request body")
 	}
+	return captured
+}
+
+// captureRequestBody 同 captureBody,发送调用方给的请求并解析为 JSON map。
+func captureRequestBody(t *testing.T, cfg Config, req *model.LLMRequest) map[string]any {
+	t.Helper()
+
+	captured := captureRequestRawBody(t, cfg, req)
 	var body map[string]any
 	if err := json.Unmarshal(captured, &body); err != nil {
 		t.Fatalf("unmarshal captured body: %v", err)
@@ -151,6 +160,74 @@ func TestWireBody_ToolSchemaKeepsRootKeywords(t *testing.T) {
 	items := schema["properties"].(map[string]any)["sections"].(map[string]any)["items"].(map[string]any)
 	if items["$ref"] != "#/$defs/section" {
 		t.Errorf("sections.items.$ref = %v, want \"#/$defs/section\"", items["$ref"])
+	}
+}
+
+// 工具 schema 含多个根级扩展关键字($defs、additionalProperties、description 等)时,
+// 连续发送同一请求在网络层发出的原始 JSON 字节必须完全一致,否则每次抖动都会击穿 prompt cache。
+func TestWireBody_ToolSchemaDeterministicBytes(t *testing.T) {
+	req := &model.LLMRequest{
+		Config: &genai.GenerateContentConfig{Tools: []*genai.Tool{{
+			FunctionDeclarations: []*genai.FunctionDeclaration{
+				{
+					Name: "compose",
+					ParametersJsonSchema: map[string]any{
+						"type":                 "object",
+						"description":          "Compose sections.",
+						"additionalProperties": false,
+						"required":             []any{"sections"},
+						"properties": map[string]any{
+							"sections": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/section"}},
+						},
+						"$defs": map[string]any{
+							"section": map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}},
+						},
+					},
+				},
+				{
+					Name: "edit",
+					ParametersJsonSchema: map[string]any{
+						"type":                 "object",
+						"description":          "Edit canvas.",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"id": map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+		}}},
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+	}
+
+	for _, tc := range []struct {
+		name                 string
+		disablePromptCaching bool
+	}{
+		{name: "caching_enabled", disablePromptCaching: false},
+		{name: "caching_disabled", disablePromptCaching: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{DisablePromptCaching: tc.disablePromptCaching}
+			first := captureRequestRawBody(t, cfg, req)
+
+			var parsed map[string]any
+			if err := json.Unmarshal(first, &parsed); err != nil {
+				t.Fatalf("unmarshal first body: %v", err)
+			}
+			tools := parsed["tools"].([]any)
+			lastTool := tools[len(tools)-1].(map[string]any)
+			if _, hasCache := lastTool["cache_control"]; hasCache == tc.disablePromptCaching {
+				t.Errorf("last tool cache_control presence = %v, want %v", hasCache, !tc.disablePromptCaching)
+			}
+
+			for i := 1; i < 30; i++ {
+				got := captureRequestRawBody(t, cfg, req)
+				if !bytes.Equal(got, first) {
+					t.Fatalf("wire body #%d drifted from first:\nfirst = %s\n  got = %s", i, first, got)
+				}
+			}
+		})
 	}
 }
 

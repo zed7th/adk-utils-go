@@ -19,6 +19,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/zed7th/adk-utils-go/genai/common"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -662,33 +663,30 @@ func (m *Model) convertTools(genaiTools []*genai.Tool) ([]anthropic.ToolUnionPar
 				// 一律经 JSON 往返得到独立副本:schema 可能是 *jsonschema.Schema、*genai.Schema
 				// 或 map,往返后统一成普通 map;下面的类型小写化会改写 map,不能动调用方的声明
 				// (同一份声明会被并发请求共用)。
-				var m map[string]any
+				var schemaMap map[string]any
 				if jsonBytes, err := json.Marshal(params); err == nil {
-					json.Unmarshal(jsonBytes, &m) //nolint:errcheck
+					json.Unmarshal(jsonBytes, &schemaMap) //nolint:errcheck
 				}
-				if m != nil {
-					lowercaseTypes(m)
-					if props, ok := m["properties"]; ok {
-						inputSchema.Properties = props
-					}
-					if req, ok := m["required"].([]any); ok {
+				if schemaMap != nil {
+					lowercaseTypes(schemaMap)
+					schemaMap["type"] = "object"
+					if req, ok := schemaMap["required"].([]any); ok {
 						strs := make([]string, len(req))
 						for i, v := range req {
 							strs[i] = fmt.Sprint(v)
 						}
-						inputSchema.Required = strs
+						schemaMap["required"] = strs
 					}
-					// 根级其余关键字原样透传($defs、additionalProperties、description 等):
-					// properties 里的 $ref 指向根级 $defs,丢掉它引用就悬空了。
-					for k, v := range m {
-						switch k {
-						case "type", "properties", "required":
-							continue
-						}
-						if inputSchema.ExtraFields == nil {
-							inputSchema.ExtraFields = make(map[string]any)
-						}
-						inputSchema.ExtraFields[k] = v
+					// 整张根级 schema 通过 param.Override 交由 encoding/json 按键名排序序列化,
+					// 避开 SDK ExtraFields 内部无序遍历 map 导致的随机键序,保持 tools 前缀稳定以命中 prompt cache。
+					// 同步填充结构体字段以兼容直读访问,保持 ExtraFields 为 nil 确保走 Override 路径。
+					inputSchema = param.Override[anthropic.ToolInputSchemaParam](schemaMap)
+					inputSchema.Type = "object"
+					if props, ok := schemaMap["properties"]; ok {
+						inputSchema.Properties = props
+					}
+					if req, ok := schemaMap["required"].([]string); ok {
+						inputSchema.Required = req
 					}
 				}
 			}
