@@ -11,9 +11,7 @@ import (
 	"google.golang.org/genai"
 )
 
-// resolveThinkingMode is the single source of truth for which on-the-wire
-// reasoning shape the adapter uses. An explicit ThinkingMode must win;
-// otherwise it is deduced from whichever knob the caller set.
+// resolveThinkingMode 按静态配置推导默认思考模式，显式指定的合法模式必须优先。
 func TestResolveThinkingMode(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -24,7 +22,9 @@ func TestResolveThinkingMode(t *testing.T) {
 		{"budget only deduces enabled", &Model{thinkingBudgetTokens: 2048}, ThinkingModeEnabled},
 		{"effort only deduces adaptive", &Model{thinkingEffort: "high"}, ThinkingModeAdaptive},
 		{"explicit enabled wins over effort", &Model{thinkingMode: ThinkingModeEnabled, thinkingEffort: "high", thinkingBudgetTokens: 2048}, ThinkingModeEnabled},
+		{"explicit enabled with effort only", &Model{thinkingMode: ThinkingModeEnabled, thinkingEffort: "high"}, ThinkingModeEnabled},
 		{"explicit adaptive wins over budget", &Model{thinkingMode: ThinkingModeAdaptive, thinkingBudgetTokens: 2048, thinkingEffort: "low"}, ThinkingModeAdaptive},
+		{"explicit disabled wins over budget and effort", &Model{thinkingMode: ThinkingModeDisabled, thinkingBudgetTokens: 2048, thinkingEffort: "high"}, ThinkingModeDisabled},
 		{"unknown mode falls back to deduction", &Model{thinkingMode: "garbage", thinkingEffort: "high"}, ThinkingModeAdaptive},
 	}
 	for _, tc := range cases {
@@ -36,10 +36,7 @@ func TestResolveThinkingMode(t *testing.T) {
 	}
 }
 
-// The enabled (classic) mode must put a budget-bearing thinking block on
-// the typed params. The adaptive mode must NOT (it is injected as raw
-// JSON via reasoningRequestOptions instead), so params.Thinking stays
-// zero for adaptive.
+// buildMessageParams 应直接使用 SDK 原生强类型填充 Thinking 与 OutputConfig。
 func TestBuildMessageParams_ThinkingBlock(t *testing.T) {
 	t.Run("enabled sets budget thinking block", func(t *testing.T) {
 		m := &Model{modelName: "claude-sonnet-4-5", thinkingBudgetTokens: 4096, maxOutputTokens: 8192}
@@ -53,16 +50,42 @@ func TestBuildMessageParams_ThinkingBlock(t *testing.T) {
 		if params.Thinking.OfEnabled.BudgetTokens != 4096 {
 			t.Errorf("BudgetTokens = %d, want 4096", params.Thinking.OfEnabled.BudgetTokens)
 		}
+		if params.OutputConfig.Effort != "" {
+			t.Errorf("classic enabled mode must not set OutputConfig.Effort, got %q", params.OutputConfig.Effort)
+		}
 	})
 
-	t.Run("adaptive leaves typed thinking block unset", func(t *testing.T) {
-		m := &Model{modelName: "claude-opus-4-8", thinkingEffort: "high", maxOutputTokens: 8192}
+	t.Run("adaptive sets typed OfAdaptive and OutputConfig.Effort", func(t *testing.T) {
+		m := &Model{modelName: "claude-opus-4-8", thinkingEffort: "high", thinkingDisplay: "summarized", maxOutputTokens: 8192}
 		params, err := m.buildMessageParams(&model.LLMRequest{Config: &genai.GenerateContentConfig{}})
 		if err != nil {
 			t.Fatalf("buildMessageParams: %v", err)
 		}
+		if params.Thinking.OfAdaptive == nil {
+			t.Fatalf("expected OfAdaptive to be set for adaptive mode")
+		}
+		if params.Thinking.OfAdaptive.Display != anthropic.ThinkingConfigAdaptiveDisplaySummarized {
+			t.Errorf("Display = %q, want summarized", params.Thinking.OfAdaptive.Display)
+		}
+		if params.OutputConfig.Effort != anthropic.OutputConfigEffortHigh {
+			t.Errorf("OutputConfig.Effort = %q, want high", params.OutputConfig.Effort)
+		}
 		if params.Thinking.OfEnabled != nil {
-			t.Errorf("adaptive mode must not set the typed OfEnabled block")
+			t.Errorf("adaptive mode must not set OfEnabled")
+		}
+	})
+
+	t.Run("disabled sets typed OfDisabled", func(t *testing.T) {
+		m := &Model{modelName: "claude-sonnet-4-5", thinkingMode: ThinkingModeDisabled, maxOutputTokens: 8192}
+		params, err := m.buildMessageParams(&model.LLMRequest{Config: &genai.GenerateContentConfig{}})
+		if err != nil {
+			t.Fatalf("buildMessageParams: %v", err)
+		}
+		if params.Thinking.OfDisabled == nil {
+			t.Fatalf("expected OfDisabled to be set for disabled mode")
+		}
+		if params.OutputConfig.Effort != "" {
+			t.Errorf("disabled mode must not set OutputConfig.Effort, got %q", params.OutputConfig.Effort)
 		}
 	})
 
@@ -72,24 +95,115 @@ func TestBuildMessageParams_ThinkingBlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildMessageParams: %v", err)
 		}
-		if params.Thinking.OfEnabled != nil {
-			t.Errorf("no reasoning must not set a thinking block")
+		if params.Thinking.OfEnabled != nil || params.Thinking.OfAdaptive != nil || params.Thinking.OfDisabled != nil {
+			t.Errorf("no reasoning must not set any thinking variant")
 		}
 	})
 }
 
-// reasoningRequestOptions is the adaptive-only path: it must produce the
-// raw-JSON options (thinking.type=adaptive + output_config.effort) for
-// adaptive and nil for everything else.
-func TestReasoningRequestOptions(t *testing.T) {
-	if opts := (&Model{thinkingEffort: "high"}).reasoningRequestOptions(); len(opts) != 2 {
-		t.Errorf("adaptive: expected 2 request options, got %d", len(opts))
+// TestClampThinkingBudget 验证 classic budget 与 max_tokens 冲突时的自动夹紧与跳过逻辑。
+func TestClampThinkingBudget(t *testing.T) {
+	cases := []struct {
+		name      string
+		budget    int64
+		maxTokens int64
+		want      int64
+	}{
+		{"within maxTokens unchanged", 4096, 8192, 4096},
+		{"summary cap 6000 clamps 8192 to half", 8192, 6000, 3000},
+		{"tight cap 1500 clamps to min 1024", 8192, 1500, 1024},
+		{"equal to min 1024 skips thinking", 8192, 1024, 0},
+		{"tiny cap 512 skips thinking", 8192, 512, 0},
+		{"zero budget stays zero", 0, 8192, 0},
 	}
-	if opts := (&Model{thinkingBudgetTokens: 4096}).reasoningRequestOptions(); opts != nil {
-		t.Errorf("enabled: expected nil request options, got %v", opts)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := clampThinkingBudget(tc.budget, tc.maxTokens); got != tc.want {
+				t.Errorf("clampThinkingBudget(%d, %d) = %d, want %d", tc.budget, tc.maxTokens, got, tc.want)
+			}
+		})
 	}
-	if opts := (&Model{}).reasoningRequestOptions(); opts != nil {
-		t.Errorf("no reasoning: expected nil request options, got %v", opts)
+}
+
+// TestResolveThinkingForRequest 验证单次请求级 req.Config.ThinkingConfig 的覆盖优先级。
+func TestResolveThinkingForRequest(t *testing.T) {
+	zero := int32(0)
+	b2048 := int32(2048)
+
+	cases := []struct {
+		name       string
+		model      *Model
+		tc         *genai.ThinkingConfig
+		wantMode   string
+		wantEffort string
+		wantBudget int64
+	}{
+		{
+			name:       "nil ThinkingConfig keeps adapter default",
+			model:      &Model{thinkingMode: ThinkingModeAdaptive, thinkingEffort: "medium"},
+			tc:         nil,
+			wantMode:   ThinkingModeAdaptive,
+			wantEffort: "medium",
+		},
+		{
+			name:       "request ThinkingBudget=0 disables thinking",
+			model:      &Model{thinkingMode: ThinkingModeAdaptive, thinkingEffort: "high"},
+			tc:         &genai.ThinkingConfig{ThinkingBudget: &zero},
+			wantMode:   ThinkingModeDisabled,
+			wantEffort: "",
+			wantBudget: 0,
+		},
+		{
+			name:       "request ThinkingLevel overrides adaptive effort",
+			model:      &Model{thinkingMode: ThinkingModeAdaptive, thinkingEffort: "high"},
+			tc:         &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow},
+			wantMode:   ThinkingModeAdaptive,
+			wantEffort: "low",
+		},
+		{
+			name:       "request ThinkingLevel activates adaptive on zero-config model",
+			model:      &Model{},
+			tc:         &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelMedium},
+			wantMode:   ThinkingModeAdaptive,
+			wantEffort: "medium",
+		},
+		{
+			name:       "request ThinkingLevel does not re-enable locked disabled model",
+			model:      &Model{thinkingMode: ThinkingModeDisabled},
+			tc:         &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelHigh},
+			wantMode:   ThinkingModeDisabled,
+			wantEffort: "",
+		},
+		{
+			name:       "request ThinkingBudget>0 ignored on locked adaptive model",
+			model:      &Model{thinkingMode: ThinkingModeAdaptive, thinkingEffort: "medium"},
+			tc:         &genai.ThinkingConfig{ThinkingBudget: &b2048},
+			wantMode:   ThinkingModeAdaptive,
+			wantEffort: "medium",
+		},
+		{
+			name:       "request ThinkingBudget>0 overrides enabled budget",
+			model:      &Model{thinkingMode: ThinkingModeEnabled, thinkingBudgetTokens: 8192},
+			tc:         &genai.ThinkingConfig{ThinkingBudget: &b2048},
+			wantMode:   ThinkingModeEnabled,
+			wantBudget: 2048,
+		},
+		{
+			name:       "request ThinkingLevel overrides enabled+effort model",
+			model:      &Model{thinkingMode: ThinkingModeEnabled, thinkingEffort: "high"},
+			tc:         &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow},
+			wantMode:   ThinkingModeEnabled,
+			wantEffort: "low",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &model.LLMRequest{Config: &genai.GenerateContentConfig{ThinkingConfig: tc.tc}}
+			mode, effort, budget := tc.model.resolveThinkingForRequest(req)
+			if mode != tc.wantMode || effort != tc.wantEffort || budget != tc.wantBudget {
+				t.Errorf("got (%q, %q, %d), want (%q, %q, %d)", mode, effort, budget, tc.wantMode, tc.wantEffort, tc.wantBudget)
+			}
+		})
 	}
 }
 
@@ -102,10 +216,10 @@ func TestBuildMessageParams_ReasoningValidation(t *testing.T) {
 			t.Fatalf("expected error for adaptive mode without effort")
 		}
 	})
-	t.Run("enabled without budget errors", func(t *testing.T) {
+	t.Run("enabled without budget or effort errors", func(t *testing.T) {
 		m := &Model{modelName: "x", thinkingMode: ThinkingModeEnabled}
 		if _, err := m.buildMessageParams(&model.LLMRequest{Config: &genai.GenerateContentConfig{}}); err == nil {
-			t.Fatalf("expected error for enabled mode without budget")
+			t.Fatalf("expected error for enabled mode without budget or effort")
 		}
 	})
 }

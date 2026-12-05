@@ -144,10 +144,13 @@ agent, _ := llmagent.New(llmagent.Config{
 
 #### Extended Thinking (reasoning)
 
-Claude can produce an internal reasoning chain before its final answer. There are **two reasoning APIs**, and Anthropic rejects the wrong one with an HTTP 400, so you pick per model with `ThinkingMode`:
+Claude and compatible Messages endpoints can produce an internal reasoning chain before the final answer. Pick the default mode per model with `ThinkingMode`:
 
-- **Classic (`"enabled"`)**: budget-based. Reasoning tokens count as output tokens, so `ThinkingBudgetTokens` must be `>= 1024` and strictly less than `MaxOutputTokens`. Accepted by Claude 3.7, Sonnet 4 and Opus 4.
-- **Adaptive (`"adaptive"`)**: effort-based. Set `ThinkingEffort` to `"low"`, `"medium"` or `"high"` (some models also accept `"xhigh"` / `"max"`). Required by Opus 4.5 and newer, which reject the classic form.
+- **Adaptive (`"adaptive"`)**: effort-based (`thinking: {"type":"adaptive"}` + `output_config.effort`). Set `ThinkingEffort` to `"low"`, `"medium"`, `"high"` (some models also accept `"xhigh"` / `"max"`). Recommended for Opus 4.5+ and newer Messages-compatible models.
+- **Enabled (`"enabled"`)**: supports both the classic budget form (`ThinkingBudgetTokens >= 1024`, automatically clamped or skipped when a per-request `MaxOutputTokens` is smaller than the budget) and the budget-free effort form (`ThinkingModeEnabled` + `ThinkingEffort` without a budget, sending `thinking: {"type":"enabled"}` + `output_config.effort` for endpoints such as DeepSeek native Messages).
+- **Disabled (`"disabled"`)**: explicitly sends `thinking: {"type":"disabled"}`.
+
+Optional `ThinkingDisplay` (`"summarized"` or `"omitted"`) forwards display control via the SDK's typed fields. Per-request `req.Config.ThinkingConfig` overrides the adapter default (`ThinkingBudget == 0` sends `disabled`; `ThinkingLevel` overrides `effort`; positive `ThinkingBudget` overrides classic budget unless `ThinkingMode` is locked to `adaptive` or `disabled`).
 
 `ThinkingMode` is optional. Leave it empty and the client deduces the API from the field you set: `ThinkingEffort` set means adaptive; otherwise a `ThinkingBudgetTokens > 0` means enabled.
 

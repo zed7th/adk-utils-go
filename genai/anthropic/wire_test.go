@@ -16,11 +16,8 @@ import (
 	"google.golang.org/genai"
 )
 
-// captureBody spins up a fake Anthropic endpoint, points a Model at it via
-// BaseURL, fires one non-streaming request and returns the raw JSON body
-// the SDK actually put on the wire. This exercises reasoningRequestOptions
-// end to end (the option mutates the serialized body via sjson, so the only
-// faithful way to assert on it is to inspect the real outgoing request).
+// captureBody 启动本地假 Anthropic 端点，发起一次非流式请求并返回 SDK 实际发出的原始 JSON 请求体，
+// 用于端到端断言线格式（thinking / output_config / tool_choice / schema / cache_control 等）。
 func captureBody(t *testing.T, cfg Config) map[string]any {
 	t.Helper()
 	return captureRequestBody(t, cfg, &model.LLMRequest{
@@ -112,6 +109,148 @@ func TestWireBody_Enabled(t *testing.T) {
 	if _, present := body["output_config"]; present {
 		t.Errorf("classic mode must not send output_config, got %v", body["output_config"])
 	}
+}
+
+// TestWireBody_Disabled 验证显式 disabled 模式发送 thinking={"type":"disabled"} 且不携带 output_config。
+func TestWireBody_Disabled(t *testing.T) {
+	body := captureBody(t, Config{ThinkingMode: ThinkingModeDisabled})
+
+	thinking, ok := body["thinking"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a thinking object, got %v", body["thinking"])
+	}
+	if thinking["type"] != "disabled" {
+		t.Errorf("thinking.type = %v, want \"disabled\"", thinking["type"])
+	}
+	if _, present := body["output_config"]; present {
+		t.Errorf("disabled mode must not send output_config, got %v", body["output_config"])
+	}
+}
+
+// TestWireBody_EnabledWithEffort 验证无预算的 enabled + effort 形态（适配 DeepSeek 原生 Messages 协议）：
+// 仅发送 thinking={"type":"enabled"}（不含 budget_tokens）+ output_config={"effort":"high"}。
+func TestWireBody_EnabledWithEffort(t *testing.T) {
+	body := captureBody(t, Config{
+		ThinkingMode:   ThinkingModeEnabled,
+		ThinkingEffort: "high",
+	})
+
+	thinking, ok := body["thinking"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a thinking object, got %v", body["thinking"])
+	}
+	if thinking["type"] != "enabled" {
+		t.Errorf("thinking.type = %v, want \"enabled\"", thinking["type"])
+	}
+	if _, hasBudget := thinking["budget_tokens"]; hasBudget {
+		t.Errorf("enabled+effort mode must not send budget_tokens, got %v", thinking["budget_tokens"])
+	}
+	oc, ok := body["output_config"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected an output_config object, got %v", body["output_config"])
+	}
+	if oc["effort"] != "high" {
+		t.Errorf("output_config.effort = %v, want \"high\"", oc["effort"])
+	}
+}
+
+// TestWireBody_AdaptiveWithDisplay 验证 adaptive 模式透传 ThinkingDisplay。
+func TestWireBody_AdaptiveWithDisplay(t *testing.T) {
+	body := captureBody(t, Config{
+		ThinkingMode:    ThinkingModeAdaptive,
+		ThinkingEffort:  "medium",
+		ThinkingDisplay: "summarized",
+	})
+
+	thinking, ok := body["thinking"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a thinking object, got %v", body["thinking"])
+	}
+	if thinking["type"] != "adaptive" {
+		t.Errorf("thinking.type = %v, want \"adaptive\"", thinking["type"])
+	}
+	if thinking["display"] != "summarized" {
+		t.Errorf("thinking.display = %v, want \"summarized\"", thinking["display"])
+	}
+	oc, ok := body["output_config"].(map[string]any)
+	if !ok || oc["effort"] != "medium" {
+		t.Errorf("output_config = %v, want effort=medium", body["output_config"])
+	}
+}
+
+// TestWireBody_EnabledBudgetClamp 验证请求级 MaxOutputTokens 收窄时自动夹紧或跳过 classic budget，避免 400。
+func TestWireBody_EnabledBudgetClamp(t *testing.T) {
+	t.Run("summary cap 6000 clamps 8192 to 3000", func(t *testing.T) {
+		body := captureRequestBody(t,
+			Config{ThinkingMode: ThinkingModeEnabled, ThinkingBudgetTokens: 8192, MaxOutputTokens: 16384},
+			&model.LLMRequest{
+				Config:   &genai.GenerateContentConfig{MaxOutputTokens: 6000},
+				Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "summarize"}}}},
+			},
+		)
+		if body["max_tokens"] != float64(6000) {
+			t.Errorf("max_tokens = %v, want 6000", body["max_tokens"])
+		}
+		thinking, ok := body["thinking"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected a thinking object, got %v", body["thinking"])
+		}
+		if thinking["budget_tokens"] != float64(3000) {
+			t.Errorf("thinking.budget_tokens = %v, want 3000", thinking["budget_tokens"])
+		}
+	})
+
+	t.Run("tiny cap 512 omits classic thinking", func(t *testing.T) {
+		body := captureRequestBody(t,
+			Config{ThinkingMode: ThinkingModeEnabled, ThinkingBudgetTokens: 8192, MaxOutputTokens: 16384},
+			&model.LLMRequest{
+				Config:   &genai.GenerateContentConfig{MaxOutputTokens: 512},
+				Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "short"}}}},
+			},
+		)
+		if _, present := body["thinking"]; present {
+			t.Errorf("expected thinking to be omitted when max_tokens<=1024, got %v", body["thinking"])
+		}
+	})
+}
+
+// TestWireBody_RequestThinkingConfigOverride 验证请求级 ThinkingConfig 覆盖 effort 与显式关闭思考。
+func TestWireBody_RequestThinkingConfigOverride(t *testing.T) {
+	t.Run("request ThinkingLevel overrides effort", func(t *testing.T) {
+		body := captureRequestBody(t,
+			Config{ThinkingMode: ThinkingModeAdaptive, ThinkingEffort: "medium"},
+			&model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow},
+				},
+				Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+			},
+		)
+		oc, ok := body["output_config"].(map[string]any)
+		if !ok || oc["effort"] != "low" {
+			t.Errorf("output_config = %v, want effort=low", body["output_config"])
+		}
+	})
+
+	t.Run("request ThinkingBudget=0 sends disabled", func(t *testing.T) {
+		zero := int32(0)
+		body := captureRequestBody(t,
+			Config{ThinkingMode: ThinkingModeAdaptive, ThinkingEffort: "high"},
+			&model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &zero},
+				},
+				Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+			},
+		)
+		thinking, ok := body["thinking"].(map[string]any)
+		if !ok || thinking["type"] != "disabled" {
+			t.Errorf("thinking = %v, want type=disabled", body["thinking"])
+		}
+		if _, present := body["output_config"]; present {
+			t.Errorf("disabled override must not send output_config, got %v", body["output_config"])
+		}
+	})
 }
 
 // 工具 schema 的根级关键字要原样上线:properties 里的 $ref 指向根级 $defs,

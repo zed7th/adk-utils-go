@@ -402,3 +402,10 @@ fabricates input. It is the caller's responsibility not to end on an assistant
 turn unless the target model supports prefill. Note `repairMessageHistory` can
 leave a history ending in assistant (after dropping a trailing orphan tool_use);
 that is the most likely way to hit this. Observed on `claude-sonnet-4-6`.
+
+### A11 - 原生强类型思考配置、请求级覆盖与两条协议边缘防御
+
+- **SDK 原生强类型**：不再使用 `option.WithJSONSet` / `sjson` 绕路注入 `thinking.type=adaptive` 与 `output_config.effort`，改为在 `buildMessageParams` 中直接赋值 `anthropic-sdk-go v1.84.0` 原生的 `ThinkingConfigParamUnion`（`OfAdaptive` / `OfEnabled` / `OfDisabled`）与 `OutputConfigParam`，并支持 `ThinkingDisplay` 透传（`"summarized"` / `"omitted"`）与显式 `ThinkingModeDisabled`。
+- **请求级 `req.Config.ThinkingConfig` 覆盖**：适配器 `Config` 作为默认值，单次请求可通过 `req.Config.ThinkingConfig` 按确定性优先级覆盖（`ThinkingBudget == 0` 显式下发 `disabled`；正数 `ThinkingBudget` 在未锁定 `adaptive`/`disabled` 时覆盖 classic 预算；`ThinkingLevel` 覆盖自适应或无预算 `enabled` 模式的 `effort`，零配置适配器上自动启用 `adaptive`）。`req.Config.ThinkingConfig == nil` 时保持适配器默认，不隐式关闭思考。
+- **边缘防御 1（无预算 `enabled` + `effort` 组合）**：当调用方配置 `ThinkingModeEnabled` 且未设 `ThinkingBudgetTokens` 但设了 `ThinkingEffort` 时，通过 `param.Override` 下发纯净 `{"type":"enabled"}`（不含 `budget_tokens`）搭配强类型 `output_config.effort`，兼容 DeepSeek 原生 Messages 等不接受 `budget_tokens` 的端点。
+- **边缘防御 2（classic `budget_tokens` 与 `max_tokens` 夹紧）**：classic `enabled` 模式下若请求级覆写了较小的 `MaxOutputTokens`（如压缩摘要 `6000` 低于适配器默认预算 `8192`），自动将预算夹紧至 `max(1024, maxTokens/2)`；若 `maxTokens <= 1024` 无法容纳合法思考预算，则本次请求省略 `thinking` 块，避免触发协议 400。

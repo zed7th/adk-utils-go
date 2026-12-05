@@ -42,20 +42,23 @@ type Model struct {
 	thinkingBudgetTokens int
 	thinkingEffort       string
 	thinkingMode         string
+	thinkingDisplay      string
 	disablePromptCaching bool
 }
 
-// Reasoning API mode identifiers. They select which on-the-wire shape
-// the adapter uses to ask the model to reason:
-//
-//   - ThinkingModeEnabled is the CLASSIC API: "thinking":{"type":"enabled",
-//     "budget_tokens":N}. Accepted by Claude 3.7 / Sonnet 4 / Opus 4.
-//   - ThinkingModeAdaptive is the EFFORT-based API: "thinking":{"type":"adaptive"}
-//     plus "output_config":{"effort":"<level>"}. Required by Opus 4.5+, which
-//     reject the classic "enabled" form.
+// 思考模式常量，用于选择下发给 Messages API 的思考协议形态：
+//   - ThinkingModeEnabled：支持 classic 固定预算（thinking={"type":"enabled","budget_tokens":N}），
+//     或在未设预算但设了 ThinkingEffort 时发无预算形态（thinking={"type":"enabled"} + output_config.effort，
+//     适配 DeepSeek 原生 Messages 协议）。
+//   - ThinkingModeAdaptive：新一代自适应形态（thinking={"type":"adaptive"} + output_config.effort）。
+//   - ThinkingModeDisabled：显式关闭思考（thinking={"type":"disabled"}）。
 const (
 	ThinkingModeEnabled  = "enabled"
 	ThinkingModeAdaptive = "adaptive"
+	ThinkingModeDisabled = "disabled"
+
+	// minThinkingBudgetTokens classic enabled 模式下 Anthropic 协议要求的思考预算下限。
+	minThinkingBudgetTokens int64 = 1024
 )
 
 // HTTPOptions holds optional HTTP-level configuration for the Anthropic client.
@@ -83,44 +86,25 @@ type Config struct {
 	// or context window. When zero, the adapter defaults to 4096.
 	MaxOutputTokens int
 
-	// ThinkingMode selects which reasoning API the request uses. It exists
-	// so the caller, not the adapter, decides the shape: the adapter never
-	// inspects the model name to guess.
-	//
-	// Accepted values:
-	//
-	//   ""          Auto. The mode is deduced from the fields you set:
-	//               ThinkingEffort set        => adaptive
-	//               else ThinkingBudgetTokens > 0 => enabled
-	//               else                       => no reasoning.
-	//
-	//   "enabled"   Classic budget-based API: "thinking":{"type":"enabled"}.
-	//               Requires ThinkingBudgetTokens > 0.
-	//
-	//   "adaptive"  Effort-based API: "thinking":{"type":"adaptive"} plus
-	//               "output_config":{"effort"}. Requires ThinkingEffort.
-	//
-	// Rule of thumb: "adaptive" for Opus 4.5 and newer, "enabled" (or auto)
-	// for older models.
+	// ThinkingMode 选择适配器默认的思考协议形态（未设时按 ThinkingEffort / ThinkingBudgetTokens 自动推导）：
+	//   - ""         自动推导：设了 ThinkingEffort → adaptive；否则 ThinkingBudgetTokens > 0 → enabled；否则不下发。
+	//   - "enabled"  启用形态：有 ThinkingBudgetTokens 时走 classic 固定预算；无预算有 ThinkingEffort 时发
+	//                thinking={"type":"enabled"} + output_config.effort（适配 DeepSeek 等无 budget 端点）。
+	//   - "adaptive" 自适应形态：thinking={"type":"adaptive"} + output_config.effort，需要 ThinkingEffort。
+	//   - "disabled" 显式关闭：thinking={"type":"disabled"}。
 	ThinkingMode string
 
-	// ThinkingBudgetTokens drives the CLASSIC ("enabled") reasoning API. It
-	// is the number of output tokens Claude may spend on internal reasoning
-	// before writing its final answer. These thinking tokens count as output
-	// tokens, so the value must be >= 1024 and strictly less than
-	// MaxOutputTokens. Zero leaves classic extended thinking off.
-	//
-	// Accepted by Claude 3.7, Sonnet 4 and Opus 4. Newer models (Opus 4.5+)
-	// reject this form and need ThinkingEffort instead.
+	// ThinkingBudgetTokens classic "enabled" 模式的默认思考 token 预算（须 >= 1024 且 < MaxOutputTokens）。
+	// 若单次请求通过 req.Config.MaxOutputTokens 缩小上限导致 budget >= max_tokens，适配器会自动夹紧或跳过思考，避免 400。
 	ThinkingBudgetTokens int
 
-	// ThinkingEffort drives the newer ("adaptive") reasoning API used by
-	// Opus 4.5 and later, which reject the classic "enabled" form. It sets
-	// the reasoning depth; typical values are "low", "medium" and "high"
-	// (some models also accept "xhigh" or "max"). When set, the request
-	// sends "thinking":{"type":"adaptive"} plus "output_config":{"effort"}.
-	// Empty leaves adaptive reasoning off.
+	// ThinkingEffort 自适应或无预算 enabled 模式的默认思考强度（如 "low"、"medium"、"high"、"xhigh"、"max"），
+	// 经 SDK 原生强类型写入 output_config.effort；单次请求可通过 req.Config.ThinkingConfig.ThinkingLevel 覆盖。
 	ThinkingEffort string
+
+	// ThinkingDisplay 可选，控制响应中思考块的呈现方式（"summarized" 或 "omitted"），
+	// 留空时省略该字段以遵循模型默认行为。仅在 adaptive 或 enabled 模式下生效。
+	ThinkingDisplay string
 
 	// HTTPOptions carries optional HTTP-level overrides, such as extra
 	// request headers.
@@ -163,17 +147,16 @@ func New(cfg Config) *Model {
 		thinkingBudgetTokens: cfg.ThinkingBudgetTokens,
 		thinkingEffort:       cfg.ThinkingEffort,
 		thinkingMode:         cfg.ThinkingMode,
+		thinkingDisplay:      cfg.ThinkingDisplay,
 		disablePromptCaching: cfg.DisablePromptCaching,
 	}
 }
 
-// resolveThinkingMode returns the effective reasoning API mode for this
-// model. An explicit ThinkingMode wins; otherwise it is deduced from
-// which knob the caller set (effort -> adaptive, budget -> enabled).
-// Returns "" when no reasoning was requested at all.
+// resolveThinkingMode 按适配器静态配置推导默认思考模式；显式指定的合法模式优先，
+// 否则按 ThinkingEffort → adaptive、ThinkingBudgetTokens > 0 → enabled 推导。
 func (m *Model) resolveThinkingMode() string {
 	switch m.thinkingMode {
-	case ThinkingModeAdaptive, ThinkingModeEnabled:
+	case ThinkingModeAdaptive, ThinkingModeEnabled, ThinkingModeDisabled:
 		return m.thinkingMode
 	}
 	if m.thinkingEffort != "" {
@@ -183,6 +166,141 @@ func (m *Model) resolveThinkingMode() string {
 		return ThinkingModeEnabled
 	}
 	return ""
+}
+
+// convertThinkingLevel 将 genai.ThinkingLevel 映射为 Anthropic output_config.effort 字符串。
+func convertThinkingLevel(level genai.ThinkingLevel) string {
+	switch level {
+	case genai.ThinkingLevelMinimal, genai.ThinkingLevelLow:
+		return string(anthropic.OutputConfigEffortLow)
+	case genai.ThinkingLevelMedium:
+		return string(anthropic.OutputConfigEffortMedium)
+	case genai.ThinkingLevelHigh:
+		return string(anthropic.OutputConfigEffortHigh)
+	default:
+		return ""
+	}
+}
+
+// resolveThinkingForRequest 合并适配器默认配置与单次请求级 req.Config.ThinkingConfig，
+// 返回本次请求实际生效的思考模式、effort 与 budget（均不修改调用方入参）。
+func (m *Model) resolveThinkingForRequest(req *model.LLMRequest) (mode, effort string, budget int64) {
+	mode = m.resolveThinkingMode()
+	effort = m.thinkingEffort
+	budget = int64(m.thinkingBudgetTokens)
+
+	if req == nil || req.Config == nil || req.Config.ThinkingConfig == nil {
+		return mode, effort, budget
+	}
+	tc := req.Config.ThinkingConfig
+
+	// 1. 请求级显式关闭思考（ThinkingBudget == 0）优先级最高。
+	if tc.ThinkingBudget != nil && *tc.ThinkingBudget == 0 {
+		return ThinkingModeDisabled, "", 0
+	}
+
+	// 2. 请求级指定正数预算：仅当适配器未显式锁定 adaptive 或 disabled 时生效，
+	// 避免对拒绝 classic budget_tokens 的模型降级触发 400。
+	if tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 {
+		if m.thinkingMode != ThinkingModeAdaptive && m.thinkingMode != ThinkingModeDisabled {
+			return ThinkingModeEnabled, effort, int64(*tc.ThinkingBudget)
+		}
+	}
+
+	// 3. 请求级指定思考等级：覆盖自适应模式或无预算 enabled 模式的 effort；
+	// 适配器未配置默认思考时自动启用 adaptive 模式。
+	if lvl := convertThinkingLevel(tc.ThinkingLevel); lvl != "" {
+		switch mode {
+		case ThinkingModeDisabled:
+			// 适配器显式锁定关闭时，仅凭 ThinkingLevel 不强行开启。
+		case ThinkingModeEnabled:
+			if budget <= 0 {
+				effort = lvl
+			}
+		case ThinkingModeAdaptive:
+			effort = lvl
+		default:
+			mode = ThinkingModeAdaptive
+			effort = lvl
+		}
+	}
+
+	return mode, effort, budget
+}
+
+// clampThinkingBudget 将 classic enabled 模式的思考预算约束在合法范围 (< maxTokens) 内。
+// 当 maxTokens <= minThinkingBudgetTokens 时无法容纳任何合法预算，返回 0 表示本次请求跳过 thinking。
+func clampThinkingBudget(budget, maxTokens int64) int64 {
+	if budget <= 0 {
+		return 0
+	}
+	if budget < maxTokens {
+		return budget
+	}
+	if maxTokens <= minThinkingBudgetTokens {
+		return 0
+	}
+	return max(minThinkingBudgetTokens, maxTokens/2)
+}
+
+// applyThinkingParams 使用 SDK 原生强类型将本次请求的思考参数写入 params.Thinking 与 params.OutputConfig。
+func (m *Model) applyThinkingParams(params *anthropic.MessageNewParams, req *model.LLMRequest, maxTokens int64) error {
+	mode, effort, budget := m.resolveThinkingForRequest(req)
+
+	switch mode {
+	case ThinkingModeDisabled:
+		disabled := anthropic.NewThinkingConfigDisabledParam()
+		params.Thinking = anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}
+		return nil
+
+	case ThinkingModeAdaptive:
+		if effort == "" {
+			return fmt.Errorf("anthropic: thinking mode %q requires a non-empty ThinkingEffort", ThinkingModeAdaptive)
+		}
+		adaptive := &anthropic.ThinkingConfigAdaptiveParam{}
+		if m.thinkingDisplay != "" {
+			adaptive.Display = anthropic.ThinkingConfigAdaptiveDisplay(m.thinkingDisplay)
+		}
+		params.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: adaptive}
+		params.OutputConfig = anthropic.OutputConfigParam{
+			Effort: anthropic.OutputConfigEffort(effort),
+		}
+		return nil
+
+	case ThinkingModeEnabled:
+		if budget > 0 {
+			effective := clampThinkingBudget(budget, maxTokens)
+			if effective <= 0 {
+				// 本次请求 max_tokens 过小，不足以容纳合法 classic budget，跳过 thinking 避免 400。
+				return nil
+			}
+			enabled := &anthropic.ThinkingConfigEnabledParam{
+				BudgetTokens: effective,
+			}
+			if m.thinkingDisplay != "" {
+				enabled.Display = anthropic.ThinkingConfigEnabledDisplay(m.thinkingDisplay)
+			}
+			params.Thinking = anthropic.ThinkingConfigParamUnion{OfEnabled: enabled}
+			return nil
+		}
+		if effort != "" {
+			// 无预算的 enabled + effort 形态（如 DeepSeek 原生 Messages 协议）：
+			// ThinkingConfigEnabledParam.BudgetTokens 为必填字段，使用 param.Override 发送纯净 {"type":"enabled"}。
+			obj := map[string]any{"type": ThinkingModeEnabled}
+			if m.thinkingDisplay != "" {
+				obj["display"] = m.thinkingDisplay
+			}
+			params.Thinking = param.Override[anthropic.ThinkingConfigParamUnion](obj)
+			params.OutputConfig = anthropic.OutputConfigParam{
+				Effort: anthropic.OutputConfigEffort(effort),
+			}
+			return nil
+		}
+		return fmt.Errorf("anthropic: thinking mode %q requires ThinkingBudgetTokens > 0 or ThinkingEffort", ThinkingModeEnabled)
+
+	default:
+		return nil
+	}
 }
 
 // Name returns the model name (e.g. "claude-sonnet-4-5-20250929").
@@ -203,23 +321,6 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stre
 	return m.generate(ctx, req)
 }
 
-// reasoningRequestOptions returns the per-request options needed for
-// the adaptive (effort-based) reasoning API. When the resolved mode is
-// adaptive it injects "output_config.effort" directly into the JSON
-// body (the typed MessageNewParams has no field for it on the stable
-// API; it is added raw via sjson). The matching "thinking":{"type":
-// "adaptive"} block is set in buildMessageParams. Returns nil for any
-// other mode so the classic path is untouched.
-func (m *Model) reasoningRequestOptions() []option.RequestOption {
-	if m.resolveThinkingMode() != ThinkingModeAdaptive {
-		return nil
-	}
-	return []option.RequestOption{
-		option.WithJSONSet("thinking.type", "adaptive"),
-		option.WithJSONSet("output_config.effort", m.thinkingEffort),
-	}
-}
-
 // generate sends a single request and yields one complete response.
 func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -229,7 +330,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 			return
 		}
 
-		resp, err := m.client.Messages.New(ctx, params, m.reasoningRequestOptions()...)
+		resp, err := m.client.Messages.New(ctx, params)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -254,7 +355,7 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 			return
 		}
 
-		stream := m.client.Messages.NewStreaming(ctx, params, m.reasoningRequestOptions()...)
+		stream := m.client.Messages.NewStreaming(ctx, params)
 
 		message := anthropic.Message{}
 
@@ -321,25 +422,12 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 
 // buildMessageParams converts an LLMRequest into Anthropic's API format (system prompt, messages, tools, config).
 func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewParams, error) {
-	// Validate the reasoning configuration up front so misconfiguration
-	// fails locally with a clear message instead of as a server-side 400.
-	switch m.resolveThinkingMode() {
-	case ThinkingModeAdaptive:
-		if m.thinkingEffort == "" {
-			return anthropic.MessageNewParams{}, fmt.Errorf("anthropic: thinking mode %q requires a non-empty ThinkingEffort", ThinkingModeAdaptive)
-		}
-	case ThinkingModeEnabled:
-		if m.thinkingBudgetTokens <= 0 {
-			return anthropic.MessageNewParams{}, fmt.Errorf("anthropic: thinking mode %q requires ThinkingBudgetTokens > 0", ThinkingModeEnabled)
-		}
-	}
-
 	// Default max tokens (required by Anthropic API)
 	maxTokens := int64(4096)
 	if m.maxOutputTokens > 0 {
 		maxTokens = int64(m.maxOutputTokens)
 	}
-	if req.Config != nil && req.Config.MaxOutputTokens > 0 {
+	if req != nil && req.Config != nil && req.Config.MaxOutputTokens > 0 {
 		maxTokens = int64(req.Config.MaxOutputTokens)
 	}
 
@@ -348,21 +436,9 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		MaxTokens: maxTokens,
 	}
 
-	// Reasoning: the resolved mode decides the on-the-wire shape.
-	//   - adaptive: the whole "thinking":{"type":"adaptive"} object plus
-	//     "output_config.effort" is injected as raw JSON at call time via
-	//     reasoningRequestOptions (the SDK's typed ThinkingConfigParamUnion
-	//     has no "adaptive" variant, only enabled/disabled). Opus 4.5+
-	//     require this and reject the classic "enabled" form, so we set
-	//     nothing on params.Thinking here.
-	//   - enabled: set the classic "thinking":{"type":"enabled",
-	//     "budget_tokens":N} block (Claude 3.7 / Sonnet 4 / Opus 4).
-	if m.resolveThinkingMode() == ThinkingModeEnabled && m.thinkingBudgetTokens > 0 {
-		params.Thinking = anthropic.ThinkingConfigParamUnion{
-			OfEnabled: &anthropic.ThinkingConfigEnabledParam{
-				BudgetTokens: int64(m.thinkingBudgetTokens),
-			},
-		}
+	// 按合并后的思考模式与协议防御规则填充强类型 Thinking / OutputConfig 字段。
+	if err := m.applyThinkingParams(&params, req, maxTokens); err != nil {
+		return anthropic.MessageNewParams{}, err
 	}
 
 	// Add system instruction if present
