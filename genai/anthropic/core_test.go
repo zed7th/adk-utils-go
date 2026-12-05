@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"google.golang.org/genai"
 )
 
@@ -26,7 +26,7 @@ func TestConvertContentToMessage(t *testing.T) {
 		name      string
 		content   *genai.Content
 		wantNil   bool
-		wantRole  anthropic.MessageParamRole
+		wantRole  string
 		wantTypes []string // ordered block discriminators: "text", "tool_use", "tool_result"
 	}{
 		{
@@ -40,7 +40,7 @@ func TestConvertContentToMessage(t *testing.T) {
 				Role:  "user",
 				Parts: []*genai.Part{{Text: "hello world"}},
 			},
-			wantRole:  anthropic.MessageParamRoleUser,
+			wantRole:  roleUser,
 			wantTypes: []string{"text"},
 		},
 		{
@@ -55,7 +55,7 @@ func TestConvertContentToMessage(t *testing.T) {
 					}},
 				},
 			},
-			wantRole:  anthropic.MessageParamRoleAssistant,
+			wantRole:  roleAssistant,
 			wantTypes: []string{"tool_use"},
 		},
 		{
@@ -69,7 +69,7 @@ func TestConvertContentToMessage(t *testing.T) {
 					}},
 				},
 			},
-			wantRole:  anthropic.MessageParamRoleUser,
+			wantRole:  roleUser,
 			wantTypes: []string{"tool_result"},
 		},
 		{
@@ -81,7 +81,7 @@ func TestConvertContentToMessage(t *testing.T) {
 					{FunctionCall: &genai.FunctionCall{ID: "call_2", Name: "test_func"}},
 				},
 			},
-			wantRole:  anthropic.MessageParamRoleAssistant,
+			wantRole:  roleAssistant,
 			wantTypes: []string{"text", "tool_use"},
 		},
 	}
@@ -103,11 +103,11 @@ func TestConvertContentToMessage(t *testing.T) {
 			if got == nil {
 				t.Fatalf("expected message, got nil")
 			}
-			if got.Role != c.wantRole {
-				t.Errorf("Role = %q, want %q", got.Role, c.wantRole)
+			if messageRole(*got) != c.wantRole {
+				t.Errorf("Role = %q, want %q", messageRole(*got), c.wantRole)
 			}
 
-			gotTypes := blockTypes(got.Content)
+			gotTypes := blockTypes(messageBlocks(*got))
 			if !equalStringSlices(gotTypes, c.wantTypes) {
 				t.Errorf("block types = %v, want %v", gotTypes, c.wantTypes)
 			}

@@ -6,11 +6,15 @@ package completions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/openai/openai-go/v4"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -82,6 +86,9 @@ func TestWireBody_NilFunctionCallArgs(t *testing.T) {
 			{Role: "model", Parts: []*genai.Part{
 				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "exit_loop"}},
 			}},
+			{Role: "user", Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "call_1", Response: map[string]any{"ok": true}}},
+			}},
 		},
 	})
 
@@ -101,6 +108,9 @@ func TestWireBody_NilFunctionResponse(t *testing.T) {
 	body := captureBodyWithNoDialect(t, &model.LLMRequest{
 		Config: &genai.GenerateContentConfig{},
 		Contents: []*genai.Content{
+			{Role: "model", Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "exit_loop", Args: map[string]any{}}},
+			}},
 			{Role: "user", Parts: []*genai.Part{
 				{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}},
 			}},
@@ -356,5 +366,190 @@ func TestGenerateStream_NilDialectIgnoresReasoningChunks(t *testing.T) {
 	}
 	if parts[0].Thought || parts[0].Text != "answer" {
 		t.Errorf("part = %#v, want the plain answer", parts[0])
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed *atomic.Bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type sseMockTransport struct {
+	payload string
+	closed  *atomic.Bool
+}
+
+func (tr *sseMockTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       &trackingReadCloser{Reader: strings.NewReader(tr.payload), closed: tr.closed},
+	}, nil
+}
+
+// TestStream_ClosesBodyOnEarlyBreak 验证调用方提前退出流式迭代时响应体会被可靠关闭。
+func TestStream_ClosesBodyOnEarlyBreak(t *testing.T) {
+	var closed atomic.Bool
+	payload := "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n"
+
+	m := New(Config{
+		BaseURL:     "https://mock.invalid/v1",
+		APIKey:      "test-key",
+		ModelName:   "gpt-test",
+		HTTPOptions: HTTPOptions{Client: &http.Client{Transport: &sseMockTransport{payload: payload, closed: &closed}}},
+	})
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}}}
+
+	for resp, err := range m.GenerateContent(context.Background(), req, true) {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.Partial {
+			break
+		}
+	}
+	if !closed.Load() {
+		t.Fatal("stream response body was not closed after early break")
+	}
+}
+
+// TestStream_EmptySSEYieldsErrNoChoices 验证网关返回 200 空 SSE 流时显式报错。
+func TestStream_EmptySSEYieldsErrNoChoices(t *testing.T) {
+	var closed atomic.Bool
+	m := New(Config{
+		BaseURL:     "https://mock.invalid/v1",
+		APIKey:      "test-key",
+		ModelName:   "gpt-test",
+		HTTPOptions: HTTPOptions{Client: &http.Client{Transport: &sseMockTransport{payload: "", closed: &closed}}},
+	})
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}}}
+
+	var gotErr error
+	for _, err := range m.GenerateContent(context.Background(), req, true) {
+		gotErr = err
+	}
+	if !errors.Is(gotErr, ErrNoChoicesInResponse) {
+		t.Fatalf("err = %v, want ErrNoChoicesInResponse", gotErr)
+	}
+	if !closed.Load() {
+		t.Fatal("empty SSE response body was not closed")
+	}
+}
+
+// TestWireBody_ConfigDefaultsAndCacheKey 验证 MaxOutputTokens / UseMaxCompletionTokens / PromptCacheKey / ThinkingBudget=0。
+func TestWireBody_ConfigDefaultsAndCacheKey(t *testing.T) {
+	var captured []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	zero := int32(0)
+	m := New(Config{
+		BaseURL:                srv.URL,
+		APIKey:                 "test-key",
+		ModelName:              "o3-test",
+		MaxOutputTokens:        16000,
+		UseMaxCompletionTokens: true,
+		PromptCacheKey:         "sess-42",
+	})
+	req := &model.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &zero},
+		},
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+	}
+	for _, err := range m.GenerateContent(context.Background(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent: %v", err)
+		}
+	}
+	var body map[string]any
+	if err := json.Unmarshal(captured, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["max_completion_tokens"] != float64(16000) {
+		t.Errorf("max_completion_tokens = %v, want 16000", body["max_completion_tokens"])
+	}
+	if _, hasOld := body["max_tokens"]; hasOld {
+		t.Errorf("UseMaxCompletionTokens=true must not send max_tokens")
+	}
+	if body["prompt_cache_key"] != "sess-42" {
+		t.Errorf("prompt_cache_key = %v, want sess-42", body["prompt_cache_key"])
+	}
+	if body["reasoning_effort"] != "none" {
+		t.Errorf("reasoning_effort = %v, want none", body["reasoning_effort"])
+	}
+}
+
+// TestWireBody_RepairOrphanTools 验证双向清理孤立 tool_call 与孤立 tool 消息。
+func TestWireBody_RepairOrphanTools(t *testing.T) {
+	body := captureBodyWithNoDialect(t, &model.LLMRequest{
+		Config: &genai.GenerateContentConfig{},
+		Contents: []*genai.Content{
+			{Role: "user", Parts: []*genai.Part{{Text: "start"}}},
+			{Role: "model", Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "orphan_call", Name: "fn"}}}},
+			{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "orphan_res", Response: map[string]any{"ok": true}}}}},
+			{Role: "user", Parts: []*genai.Part{{Text: "continue"}}},
+		},
+	})
+	msgs, _ := body["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 user messages after dropping orphans, got %d: %v", len(msgs), msgs)
+	}
+}
+
+// TestConvertToFunctionParams_DoesNotMutateCallerMap 防止并发请求共享 schema map 时触发 data race。
+func TestConvertToFunctionParams_DoesNotMutateCallerMap(t *testing.T) {
+	src := map[string]any{
+		"type": "OBJECT",
+	}
+	got := convertToFunctionParams(src)
+	if src["type"] != "OBJECT" {
+		t.Fatalf("caller map type was mutated: %v", src["type"])
+	}
+	if _, leaked := src["properties"]; leaked {
+		t.Fatalf("caller map gained properties key")
+	}
+	if got["type"] != "object" || got["properties"] == nil {
+		t.Fatalf("converted params unexpected: %#v", got)
+	}
+}
+
+// TestUpstreamErrorIncludesRawBody 验证上游 *openai.Error 附带原始响应体并保留 errors.As 链。
+func TestUpstreamErrorIncludesRawBody(t *testing.T) {
+	const rawBody = `{"error":{"message":"content blocked","code":"data_inspection_failed"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-should-retry", "false")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, rawBody)
+	}))
+	defer srv.Close()
+
+	m := New(Config{BaseURL: srv.URL, APIKey: "test-key", ModelName: "gpt-test"})
+	var gotErr error
+	for _, err := range m.GenerateContent(context.Background(), &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+	}, false) {
+		gotErr = err
+	}
+	if gotErr == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(gotErr.Error(), "data_inspection_failed") {
+		t.Fatalf("error = %q, want upstream body included", gotErr.Error())
+	}
+	apiErr, ok := errors.AsType[*openai.Error](gotErr)
+	if !ok || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("errors.As[*openai.Error] failed: ok=%v err=%v", ok, apiErr)
 	}
 }

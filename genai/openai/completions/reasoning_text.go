@@ -4,6 +4,8 @@
 package completions
 
 import (
+	"strings"
+
 	"google.golang.org/genai"
 )
 
@@ -83,9 +85,9 @@ func (d TextDialect) EncodeReasoning(thoughts []*genai.Part) map[string]any {
 	return map[string]any{d.writeField(): joinTexts(texts)}
 }
 
-// textReasoningAccumulator concatenates the deltas' reasoning texts.
+// textReasoningAccumulator concatenates the deltas' reasoning texts using strings.Builder.
 type textReasoningAccumulator struct {
-	text string
+	sb strings.Builder
 }
 
 func (a *textReasoningAccumulator) AddDelta(parts []*genai.Part) {
@@ -93,13 +95,13 @@ func (a *textReasoningAccumulator) AddDelta(parts []*genai.Part) {
 		if part == nil {
 			continue
 		}
-		a.text += part.Text
+		a.sb.WriteString(part.Text)
 	}
 }
 
 func (a *textReasoningAccumulator) Parts() []*genai.Part {
-	if a.text == "" {
+	if a.sb.Len() == 0 {
 		return nil
 	}
-	return []*genai.Part{thoughtPart(a.text)}
+	return []*genai.Part{thoughtPart(a.sb.String())}
 }

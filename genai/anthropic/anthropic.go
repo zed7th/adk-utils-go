@@ -12,14 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"mime"
-	"net/http"
+	"log/slog"
 	"regexp"
 	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/packages/param"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 	"github.com/zed7th/adk-utils-go/genai/common"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -51,21 +50,20 @@ type Model struct {
 //     或在未设预算但设了 ThinkingEffort 时发无预算形态（thinking={"type":"enabled"} + output_config.effort，
 //     适配 DeepSeek 原生 Messages 协议）。
 //   - ThinkingModeAdaptive：新一代自适应形态（thinking={"type":"adaptive"} + output_config.effort）。
+//   - ThinkingModeBetweenTools：仅在工具调用之间触发思考（thinking={"type":"between_tools"}，SDK v2 新增）。
 //   - ThinkingModeDisabled：显式关闭思考（thinking={"type":"disabled"}）。
 const (
-	ThinkingModeEnabled  = "enabled"
-	ThinkingModeAdaptive = "adaptive"
-	ThinkingModeDisabled = "disabled"
+	ThinkingModeEnabled      = "enabled"
+	ThinkingModeAdaptive     = "adaptive"
+	ThinkingModeBetweenTools = "between_tools"
+	ThinkingModeDisabled     = "disabled"
 
 	// minThinkingBudgetTokens classic enabled 模式下 Anthropic 协议要求的思考预算下限。
 	minThinkingBudgetTokens int64 = 1024
 )
 
-// HTTPOptions holds optional HTTP-level configuration for the Anthropic client.
-type HTTPOptions struct {
-	Client  *http.Client
-	Headers http.Header
-}
+// HTTPOptions 复用 genai/common 的统一 HTTP 传输层配置（类型别名保持调用方源码兼容）。
+type HTTPOptions = common.HTTPOptions
 
 // Config holds configuration for creating a new Model.
 type Config struct {
@@ -107,8 +105,12 @@ type Config struct {
 	ThinkingDisplay string
 
 	// HTTPOptions carries optional HTTP-level overrides, such as extra
-	// request headers.
+	// request headers or a shared *http.Client.
 	HTTPOptions HTTPOptions
+
+	// MaxRetries 可选，控制底层 SDK 在可重试错误上的最大重试次数；
+	// 为 nil 时遵循 SDK 默认策略（通常为 2 次），设为 0 可禁用 SDK 自动重试。
+	MaxRetries *int
 
 	// DisablePromptCaching turns OFF the cache_control breakpoints the
 	// adapter stamps on every request (see caching.go). Caching is on
@@ -131,6 +133,9 @@ func New(cfg Config) *Model {
 	}
 	if cfg.HTTPOptions.Client != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPOptions.Client))
+	}
+	if cfg.MaxRetries != nil {
+		opts = append(opts, option.WithMaxRetries(*cfg.MaxRetries))
 	}
 	for k, vals := range cfg.HTTPOptions.Headers {
 		for _, v := range vals {
@@ -156,7 +161,7 @@ func New(cfg Config) *Model {
 // 否则按 ThinkingEffort → adaptive、ThinkingBudgetTokens > 0 → enabled 推导。
 func (m *Model) resolveThinkingMode() string {
 	switch m.thinkingMode {
-	case ThinkingModeAdaptive, ThinkingModeEnabled, ThinkingModeDisabled:
+	case ThinkingModeAdaptive, ThinkingModeEnabled, ThinkingModeBetweenTools, ThinkingModeDisabled:
 		return m.thinkingMode
 	}
 	if m.thinkingEffort != "" {
@@ -199,15 +204,17 @@ func (m *Model) resolveThinkingForRequest(req *model.LLMRequest) (mode, effort s
 		return ThinkingModeDisabled, "", 0
 	}
 
-	// 2. 请求级指定正数预算：仅当适配器未显式锁定 adaptive 或 disabled 时生效，
+	// 2. 请求级指定正数预算：仅当适配器未显式锁定 adaptive / between_tools / disabled 时生效，
 	// 避免对拒绝 classic budget_tokens 的模型降级触发 400。
 	if tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 {
-		if m.thinkingMode != ThinkingModeAdaptive && m.thinkingMode != ThinkingModeDisabled {
+		if m.thinkingMode != ThinkingModeAdaptive &&
+			m.thinkingMode != ThinkingModeBetweenTools &&
+			m.thinkingMode != ThinkingModeDisabled {
 			return ThinkingModeEnabled, effort, int64(*tc.ThinkingBudget)
 		}
 	}
 
-	// 3. 请求级指定思考等级：覆盖自适应模式或无预算 enabled 模式的 effort；
+	// 3. 请求级指定思考等级：覆盖自适应模式、between_tools 或无预算 enabled 模式的 effort；
 	// 适配器未配置默认思考时自动启用 adaptive 模式。
 	if lvl := convertThinkingLevel(tc.ThinkingLevel); lvl != "" {
 		switch mode {
@@ -217,7 +224,7 @@ func (m *Model) resolveThinkingForRequest(req *model.LLMRequest) (mode, effort s
 			if budget <= 0 {
 				effort = lvl
 			}
-		case ThinkingModeAdaptive:
+		case ThinkingModeAdaptive, ThinkingModeBetweenTools:
 			effort = lvl
 		default:
 			mode = ThinkingModeAdaptive
@@ -253,6 +260,15 @@ func (m *Model) applyThinkingParams(params *anthropic.MessageNewParams, req *mod
 		params.Thinking = anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}
 		return nil
 
+	case ThinkingModeBetweenTools:
+		params.Thinking = anthropic.ThinkingConfigParamUnion{
+			OfBetweenTools: &anthropic.ThinkingConfigBetweenToolsParam{},
+		}
+		if effort != "" {
+			params.OutputConfig.Effort = anthropic.OutputConfigEffort(effort)
+		}
+		return nil
+
 	case ThinkingModeAdaptive:
 		if effort == "" {
 			return fmt.Errorf("anthropic: thinking mode %q requires a non-empty ThinkingEffort", ThinkingModeAdaptive)
@@ -262,9 +278,7 @@ func (m *Model) applyThinkingParams(params *anthropic.MessageNewParams, req *mod
 			adaptive.Display = anthropic.ThinkingConfigAdaptiveDisplay(m.thinkingDisplay)
 		}
 		params.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: adaptive}
-		params.OutputConfig = anthropic.OutputConfigParam{
-			Effort: anthropic.OutputConfigEffort(effort),
-		}
+		params.OutputConfig.Effort = anthropic.OutputConfigEffort(effort)
 		return nil
 
 	case ThinkingModeEnabled:
@@ -291,9 +305,7 @@ func (m *Model) applyThinkingParams(params *anthropic.MessageNewParams, req *mod
 				obj["display"] = m.thinkingDisplay
 			}
 			params.Thinking = param.Override[anthropic.ThinkingConfigParamUnion](obj)
-			params.OutputConfig = anthropic.OutputConfigParam{
-				Effort: anthropic.OutputConfigEffort(effort),
-			}
+			params.OutputConfig.Effort = anthropic.OutputConfigEffort(effort)
 			return nil
 		}
 		return fmt.Errorf("anthropic: thinking mode %q requires ThinkingBudgetTokens > 0 or ThinkingEffort", ThinkingModeEnabled)
@@ -356,6 +368,8 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		stream := m.client.Messages.NewStreaming(ctx, params)
+		// 显式关闭响应体：调用方提前退出迭代或解析出错时防止 HTTP 连接泄漏。
+		defer stream.Close()
 
 		message := anthropic.Message{}
 
@@ -442,7 +456,7 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 	}
 
 	// Add system instruction if present
-	if req.Config != nil && req.Config.SystemInstruction != nil {
+	if req != nil && req.Config != nil && req.Config.SystemInstruction != nil {
 		systemText := extractTextFromContent(req.Config.SystemInstruction)
 		if systemText != "" {
 			params.System = []anthropic.TextBlockParam{
@@ -453,33 +467,36 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 
 	// Convert content messages
 	messages := []anthropic.MessageParam{}
-	for _, content := range req.Contents {
-		msg, err := m.convertContentToMessage(content)
-		if err != nil {
-			return anthropic.MessageNewParams{}, err
-		}
-		if msg != nil {
-			messages = append(messages, *msg)
+	if req != nil {
+		for _, content := range req.Contents {
+			msg, err := m.convertContentToMessage(content)
+			if err != nil {
+				return anthropic.MessageNewParams{}, err
+			}
+			if msg != nil {
+				messages = append(messages, *msg)
+			}
 		}
 	}
 
 	// Repair message history to comply with Anthropic's requirements
-	// (each tool_use must have a corresponding tool_result immediately after)
+	// (adjacent same-role merging + bidirectional tool_use/tool_result pairing)
 	messages = repairMessageHistory(messages)
 	messages = trimFinalAssistantWhitespace(messages)
 
 	params.Messages = messages
 
 	// Apply config settings
-	if req.Config != nil {
-		if req.Config.Temperature != nil {
-			params.Temperature = anthropic.Float(float64(*req.Config.Temperature))
-		}
-		if req.Config.TopP != nil {
-			params.TopP = anthropic.Float(float64(*req.Config.TopP))
-		}
+	// 注意：Anthropic API 2026-10-21（SDK v2）已彻底移除 temperature / top_p / top_k 采样参数，
+	// 因此这里不再映射采样参数，避免在 v2 端点触发 400。
+	if req != nil && req.Config != nil {
 		if len(req.Config.StopSequences) > 0 {
 			params.StopSequences = req.Config.StopSequences
+		}
+
+		// 结构化输出：通过 SDK v2 原生 OutputConfig.Format 透传 JSON Schema，与 Effort 共存。
+		if err := applyResponseSchema(&params, req.Config); err != nil {
+			return anthropic.MessageNewParams{}, err
 		}
 
 		// Convert tools
@@ -492,19 +509,6 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		}
 
 		// ToolConfig -> tool_choice
-		//
-		// Maps genai.FunctionCallingConfig.Mode to Anthropic's tool_choice:
-		//   ModeAuto -> {type: "auto"} (default behaviour; model may or may not call a tool)
-		//   ModeAny  -> {type: "any"}  (model MUST call a tool; use for agentic loops
-		//                              that can't handle a plain-text reply)
-		//   ModeNone -> {type: "none"} (tools disabled for this call even if provided)
-		//
-		// When AllowedFunctionNames holds exactly one name with ModeAny, Anthropic's
-		// equivalent is {type: "tool", name: "..."}. For multiple names we fall back
-		// to {type: "any"} because Anthropic's tool variant accepts a single name,
-		// not a list - same pragmatic choice as the OpenAI adapter. Callers who need
-		// a multi-function allowlist should rely on ModeAny plus prompt-level
-		// instructions to pick within the allowed set.
 		if req.Config.ToolConfig != nil && req.Config.ToolConfig.FunctionCallingConfig != nil {
 			fcc := req.Config.ToolConfig.FunctionCallingConfig
 			switch fcc.Mode {
@@ -520,6 +524,12 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 				if len(fcc.AllowedFunctionNames) == 1 {
 					params.ToolChoice = anthropic.ToolChoiceParamOfTool(fcc.AllowedFunctionNames[0])
 				} else {
+					if len(fcc.AllowedFunctionNames) > 1 {
+						slog.Warn("anthropic: tool_choice does not support multiple allowed function names; falling back to type=any",
+							"model", m.modelName,
+							"allowed_count", len(fcc.AllowedFunctionNames),
+						)
+					}
 					params.ToolChoice = anthropic.ToolChoiceUnionParam{
 						OfAny: &anthropic.ToolChoiceAnyParam{},
 					}
@@ -540,11 +550,17 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 
 // convertContentToMessage transforms a genai.Content (text, images, tool calls/results) into an Anthropic message.
 func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.MessageParam, error) {
+	if content == nil {
+		return nil, nil
+	}
 	role := convertRoleToAnthropic(content.Role)
 
 	var blocks []anthropic.ContentBlockParamUnion
 
 	for _, part := range content.Parts {
+		if part == nil {
+			continue
+		}
 		// Reasoning parts must be reconstructed as their dedicated block
 		// types and placed before tool_use, which is the order Anthropic
 		// expects when a turn carries both. A thought Part with non-empty
@@ -563,7 +579,7 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 		// to another conversation anyway), so drop them instead of letting
 		// the API bounce the request.
 		if part.Thought {
-			if role != anthropic.MessageParamRoleAssistant {
+			if role != roleAssistant {
 				continue
 			}
 			if part.Text != "" {
@@ -639,11 +655,15 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 		return nil, nil
 	}
 
-	return &anthropic.MessageParam{Role: role, Content: blocks}, nil
+	msg := newRoleMessage(role, blocks)
+	return &msg, nil
 }
 
 // convertResponse transforms Anthropic's response (text, tool_use blocks, usage) into the generic LLMResponse.
 func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, error) {
+	if resp == nil || len(resp.Content) == 0 {
+		return nil, ErrNoContentInResponse
+	}
 	content := &genai.Content{
 		Role:  genai.RoleModel,
 		Parts: []*genai.Part{},
@@ -736,15 +756,10 @@ func (m *Model) convertTools(genaiTools []*genai.Tool) ([]anthropic.ToolUnionPar
 			// Type is required by Anthropic API, must be "object"
 			inputSchema.Type = "object"
 			if params != nil {
-				// 一律经 JSON 往返得到独立副本:schema 可能是 *jsonschema.Schema、*genai.Schema
-				// 或 map,往返后统一成普通 map;下面的类型小写化会改写 map,不能动调用方的声明
-				// (同一份声明会被并发请求共用)。
-				var schemaMap map[string]any
-				if jsonBytes, err := json.Marshal(params); err == nil {
-					json.Unmarshal(jsonBytes, &schemaMap) //nolint:errcheck
-				}
+				// 一律经 JSON 往返得到独立副本，避免改写调用方并发共享的声明。
+				schemaMap := common.DeepCopySchema(params)
 				if schemaMap != nil {
-					lowercaseTypes(schemaMap)
+					common.LowercaseSchemaTypes(schemaMap)
 					schemaMap["type"] = "object"
 					if req, ok := schemaMap["required"].([]any); ok {
 						strs := make([]string, len(req))
@@ -780,45 +795,119 @@ func (m *Model) convertTools(genaiTools []*genai.Tool) ([]anthropic.ToolUnionPar
 	return tools, nil
 }
 
-// convertRoleToAnthropic maps "user"/"model" to Anthropic's role enum (user/assistant).
-func convertRoleToAnthropic(role string) anthropic.MessageParamRole {
+const (
+	roleUser      = "user"
+	roleAssistant = "assistant"
+	roleSystem    = "system"
+)
+
+// convertRoleToAnthropic maps "user"/"model" to Anthropic's role string ("user"/"assistant").
+func convertRoleToAnthropic(role string) string {
 	switch role {
 	case "user":
-		return anthropic.MessageParamRoleUser
+		return roleUser
 	case "model":
-		return anthropic.MessageParamRoleAssistant
+		return roleAssistant
 	default:
-		return anthropic.MessageParamRoleUser
+		return roleUser
 	}
 }
 
-// convertStopReason maps Anthropic's stop reasons (end_turn, max_tokens, tool_use) to genai.FinishReason.
+func newRoleMessage(role string, blocks []anthropic.ContentBlockParamUnion) anthropic.MessageParam {
+	switch role {
+	case roleAssistant:
+		return anthropic.NewAssistantMessage(blocks...)
+	default:
+		return anthropic.NewUserMessage(blocks...)
+	}
+}
+
+func messageRole(msg anthropic.MessageParam) string {
+	switch {
+	case msg.OfAssistant != nil:
+		return roleAssistant
+	case msg.OfUser != nil:
+		return roleUser
+	case msg.OfSystem != nil:
+		return roleSystem
+	default:
+		return ""
+	}
+}
+
+func messageBlocks(msg anthropic.MessageParam) []anthropic.ContentBlockParamUnion {
+	switch {
+	case msg.OfAssistant != nil:
+		return msg.OfAssistant.Content
+	case msg.OfUser != nil:
+		return msg.OfUser.Content
+	default:
+		return nil
+	}
+}
+
+func setMessageBlocks(msg *anthropic.MessageParam, blocks []anthropic.ContentBlockParamUnion) {
+	switch {
+	case msg.OfAssistant != nil:
+		msg.OfAssistant.Content = blocks
+	case msg.OfUser != nil:
+		msg.OfUser.Content = blocks
+	}
+}
+
+// applyResponseSchema 将 genai 的结构化输出 schema 写入 Anthropic SDK v2 原生 OutputConfig.Format。
+func applyResponseSchema(params *anthropic.MessageNewParams, cfg *genai.GenerateContentConfig) error {
+	var schemaMap map[string]any
+	switch {
+	case cfg.ResponseSchema != nil:
+		var err error
+		schemaMap, err = common.ConvertGenAISchema(cfg.ResponseSchema)
+		if err != nil {
+			return fmt.Errorf("anthropic: convert response schema: %w", err)
+		}
+	case cfg.ResponseJsonSchema != nil:
+		schemaMap = common.DeepCopySchema(cfg.ResponseJsonSchema)
+		if schemaMap == nil {
+			return fmt.Errorf("anthropic: response json schema cannot be converted to a JSON schema object")
+		}
+	default:
+		return nil
+	}
+	common.LowercaseSchemaTypes(schemaMap)
+	params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
+		Schema: schemaMap,
+	}
+	return nil
+}
+
+// convertStopReason maps Anthropic's stop reasons to genai.FinishReason.
 func convertStopReason(reason anthropic.StopReason) genai.FinishReason {
 	switch reason {
-	case anthropic.StopReasonEndTurn:
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence,
+		anthropic.StopReasonToolUse, anthropic.StopReasonPauseTurn:
 		return genai.FinishReasonStop
-	case anthropic.StopReasonMaxTokens:
+	case anthropic.StopReasonMaxTokens, anthropic.StopReasonModelContextWindowExceeded:
 		return genai.FinishReasonMaxTokens
-	case anthropic.StopReasonStopSequence:
-		return genai.FinishReasonStop
-	case anthropic.StopReasonToolUse:
-		return genai.FinishReasonStop
+	case anthropic.StopReasonRefusal:
+		return genai.FinishReasonSafety
 	default:
 		return genai.FinishReasonUnspecified
 	}
 }
 
 // convertToolInput converts tool input to map[string]any for storing in genai.FunctionCall.Args.
-// Used when receiving tool_use blocks from Anthropic responses.
+// 保证任何情况下（含 JSON 字面量 "null"）都不返回 nil map。
 func convertToolInput(input any) map[string]any {
 	if input == nil {
 		return map[string]any{}
 	}
 	if m, ok := input.(map[string]any); ok {
+		if m == nil {
+			return map[string]any{}
+		}
 		return m
 	}
 
-	// Get JSON bytes: use directly if json.RawMessage, otherwise marshal
 	var data []byte
 	if raw, ok := input.(json.RawMessage); ok {
 		data = raw
@@ -829,25 +918,12 @@ func convertToolInput(input any) map[string]any {
 		}
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(data, &result); err != nil {
-		return map[string]any{}
-	}
-	return result
+	return common.ParseToolArgsLenient(string(data))
 }
 
 // extractTextFromContent concatenates all text parts from a genai.Content with newlines.
 func extractTextFromContent(content *genai.Content) string {
-	if content == nil {
-		return ""
-	}
-	var texts []string
-	for _, part := range content.Parts {
-		if part.Text != "" {
-			texts = append(texts, part.Text)
-		}
-	}
-	return strings.Join(texts, "\n")
+	return common.ExtractText(content)
 }
 
 // sanitizeToolID replaces invalid tool IDs (chars outside [a-zA-Z0-9_-]) with a SHA256-based valid ID.
@@ -861,88 +937,163 @@ func sanitizeToolID(id string) string {
 	return "toolu_" + hex.EncodeToString(hash[:16])
 }
 
-// repairMessageHistory removes orphaned tool_use blocks (those without a matching tool_result in the next message).
+// mergeAdjacentSameRole 合并相邻的同角色消息，满足 Anthropic 严格 user/assistant 交替约束。
+func mergeAdjacentSameRole(messages []anthropic.MessageParam) []anthropic.MessageParam {
+	if len(messages) == 0 {
+		return messages
+	}
+	merged := make([]anthropic.MessageParam, 0, len(messages))
+	for _, msg := range messages {
+		blocks := messageBlocks(msg)
+		if len(blocks) == 0 {
+			continue
+		}
+		role := messageRole(msg)
+		if n := len(merged); n > 0 && messageRole(merged[n-1]) == role {
+			prev := messageBlocks(merged[n-1])
+			combined := make([]anthropic.ContentBlockParamUnion, 0, len(prev)+len(blocks))
+			combined = append(combined, prev...)
+			combined = append(combined, blocks...)
+			merged[n-1] = newRoleMessage(role, combined)
+			continue
+		}
+		merged = append(merged, msg)
+	}
+	return merged
+}
+
+// repairMessageHistory 修复消息历史以满足 Anthropic 协议硬约束：
+//  1. 合并相邻同角色消息（保证严格 user/assistant 交替）；
+//  2. 双向清理孤立 tool_use（无紧跟 user 对应 tool_result）与孤立 tool_result（无紧前 assistant 对应 tool_use）；
+//  3. 若清理产生空消息并导致前后同角色相邻，迭代收敛直至无孤立块且严格交替。
 func repairMessageHistory(messages []anthropic.MessageParam) []anthropic.MessageParam {
 	if len(messages) == 0 {
 		return messages
 	}
 
-	result := make([]anthropic.MessageParam, 0, len(messages))
+	current := mergeAdjacentSameRole(messages)
+	for {
+		result := make([]anthropic.MessageParam, 0, len(current))
+		droppedAny := false
 
-	for i := 0; i < len(messages); i++ {
-		msg := messages[i]
+		for i := range current {
+			msg := current[i]
+			role := messageRole(msg)
 
-		// Check if this assistant message has tool_use blocks
-		if msg.Role == anthropic.MessageParamRoleAssistant {
-			toolUseIDs := extractToolUseIDs(msg)
-
-			if len(toolUseIDs) > 0 {
-				// Check if next message is a user message with matching tool_results
-				if i+1 < len(messages) && messages[i+1].Role == anthropic.MessageParamRoleUser {
-					toolResultIDs := extractToolResultIDs(messages[i+1])
-
-					// Find which tool_use IDs have matching tool_results
-					matchedIDs := make(map[string]bool)
-					for _, id := range toolResultIDs {
-						matchedIDs[id] = true
+			if role == roleAssistant {
+				if len(extractToolUseIDs(msg)) > 0 {
+					var matchedIDs map[string]bool
+					if i+1 < len(current) && messageRole(current[i+1]) == roleUser {
+						resultIDs := extractToolResultIDs(current[i+1])
+						if len(resultIDs) > 0 {
+							matchedIDs = make(map[string]bool, len(resultIDs))
+							for _, id := range resultIDs {
+								matchedIDs[id] = true
+							}
+						}
 					}
-
-					// Filter out unmatched tool_use blocks from this message
 					filteredMsg := filterToolUse(msg, matchedIDs)
-					if hasContent(filteredMsg) {
-						result = append(result, filteredMsg)
+					if len(messageBlocks(filteredMsg)) != len(messageBlocks(msg)) {
+						droppedAny = true
 					}
-					continue
-				} else {
-					// No following user message with tool_results - remove all tool_use blocks
-					filteredMsg := filterToolUse(msg, nil)
 					if hasContent(filteredMsg) {
 						result = append(result, filteredMsg)
+					} else {
+						droppedAny = true
 					}
 					continue
 				}
 			}
+
+			if role == roleUser {
+				if len(extractToolResultIDs(msg)) > 0 {
+					var matchedIDs map[string]bool
+					if n := len(result); n > 0 && messageRole(result[n-1]) == roleAssistant {
+						useIDs := extractToolUseIDs(result[n-1])
+						if len(useIDs) > 0 {
+							matchedIDs = make(map[string]bool, len(useIDs))
+							for _, id := range useIDs {
+								matchedIDs[id] = true
+							}
+						}
+					}
+					filteredMsg := filterToolResult(msg, matchedIDs)
+					if len(messageBlocks(filteredMsg)) != len(messageBlocks(msg)) {
+						droppedAny = true
+					}
+					if hasContent(filteredMsg) {
+						result = append(result, filteredMsg)
+					} else {
+						droppedAny = true
+					}
+					continue
+				}
+			}
+
+			result = append(result, msg)
 		}
 
-		result = append(result, msg)
+		merged := mergeAdjacentSameRole(result)
+		if !droppedAny && len(merged) == len(result) {
+			return merged
+		}
+		current = merged
+		if len(current) == 0 {
+			return current
+		}
 	}
-
-	return result
 }
 
 // trimFinalAssistantWhitespace right-trims the last text block of a trailing
-// assistant message. Anthropic rejects a request whose final assistant content
-// ends in whitespace ("final assistant content cannot end with trailing
-// whitespace"): the prefill continues from those exact tokens and a trailing
-// space is ambiguous to tokenise. A block left empty after trimming is dropped,
-// since empty text blocks are also rejected.
+// assistant message. 若裁切后该尾消息已无任何内容块，则整条移除避免发出空 content 数组。
 func trimFinalAssistantWhitespace(messages []anthropic.MessageParam) []anthropic.MessageParam {
 	if len(messages) == 0 {
 		return messages
 	}
 	last := &messages[len(messages)-1]
-	if last.Role != anthropic.MessageParamRoleAssistant {
+	if messageRole(*last) != roleAssistant {
 		return messages
 	}
 
-	for i := len(last.Content) - 1; i >= 0; i-- {
-		text := last.Content[i].OfText
+	blocks := messageBlocks(*last)
+	for i := len(blocks) - 1; i >= 0; i-- {
+		text := blocks[i].OfText
 		if text == nil {
 			continue
 		}
 		text.Text = strings.TrimRight(text.Text, " \t\n\r")
 		if text.Text == "" {
-			last.Content = append(last.Content[:i], last.Content[i+1:]...)
+			blocks = append(blocks[:i], blocks[i+1:]...)
+			setMessageBlocks(last, blocks)
 		}
 		break
 	}
+	if len(blocks) == 0 {
+		return messages[:len(messages)-1]
+	}
 	return messages
+}
+
+// filterToolResult 仅保留 ToolUseID 在 allowedIDs 中的 tool_result 块，其余块保持原序。
+func filterToolResult(msg anthropic.MessageParam, allowedIDs map[string]bool) anthropic.MessageParam {
+	blocks := messageBlocks(msg)
+	filteredBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	for _, block := range blocks {
+		if block.OfToolResult != nil {
+			if allowedIDs != nil && allowedIDs[block.OfToolResult.ToolUseID] {
+				filteredBlocks = append(filteredBlocks, block)
+			}
+			continue
+		}
+		filteredBlocks = append(filteredBlocks, block)
+	}
+	return newRoleMessage(messageRole(msg), filteredBlocks)
 }
 
 // extractToolUseIDs returns all tool_use IDs from an assistant message.
 func extractToolUseIDs(msg anthropic.MessageParam) []string {
 	var ids []string
-	for _, block := range msg.Content {
+	for _, block := range messageBlocks(msg) {
 		if block.OfToolUse != nil {
 			ids = append(ids, block.OfToolUse.ID)
 		}
@@ -953,7 +1104,7 @@ func extractToolUseIDs(msg anthropic.MessageParam) []string {
 // extractToolResultIDs returns all tool_result IDs from a user message.
 func extractToolResultIDs(msg anthropic.MessageParam) []string {
 	var ids []string
-	for _, block := range msg.Content {
+	for _, block := range messageBlocks(msg) {
 		if block.OfToolResult != nil {
 			ids = append(ids, block.OfToolResult.ToolUseID)
 		}
@@ -964,7 +1115,7 @@ func extractToolResultIDs(msg anthropic.MessageParam) []string {
 // filterToolUse keeps tool_use blocks whose IDs are in allowedIDs. If allowedIDs is nil, removes all tool_use.
 func filterToolUse(msg anthropic.MessageParam, allowedIDs map[string]bool) anthropic.MessageParam {
 	var filteredBlocks []anthropic.ContentBlockParamUnion
-	for _, block := range msg.Content {
+	for _, block := range messageBlocks(msg) {
 		if block.OfToolUse != nil {
 			if allowedIDs != nil && allowedIDs[block.OfToolUse.ID] {
 				filteredBlocks = append(filteredBlocks, block)
@@ -973,7 +1124,7 @@ func filterToolUse(msg anthropic.MessageParam, allowedIDs map[string]bool) anthr
 		}
 		filteredBlocks = append(filteredBlocks, block)
 	}
-	return anthropic.MessageParam{Role: msg.Role, Content: filteredBlocks}
+	return newRoleMessage(messageRole(msg), filteredBlocks)
 }
 
 // convertInlineDataToBlock converts inline data to the appropriate Anthropic content block.
@@ -1063,39 +1214,16 @@ func convertFileDataToBlock(data *genai.FileData) (*anthropic.ContentBlockParamU
 	}
 }
 
-// normalizeMIMEType strips parameters from a MIME string ("image/png;
-// charset=utf-8" becomes "image/png") so the converters match on the media
-// type alone. Malformed strings come back unchanged and fail the match with
-// the caller's input in the error.
 func normalizeMIMEType(mimeType string) string {
-	mediaType, _, err := mime.ParseMediaType(mimeType)
-	if err != nil {
-		return mimeType
-	}
-	return mediaType
+	return common.NormalizeMIMEType(mimeType)
 }
 
 // hasContent returns true if the message has at least one content block.
 func hasContent(msg anthropic.MessageParam) bool {
-	return len(msg.Content) > 0
+	return len(messageBlocks(msg)) > 0
 }
 
-// lowercaseTypes recursively traverses a JSON schema map and lowercases all "type" fields
-// to comply with Anthropic's JSON schema validation.
+// lowercaseTypes recursively traverses a JSON schema map and lowercases all "type" fields.
 func lowercaseTypes(m map[string]any) {
-	for k, v := range m {
-		if k == "type" {
-			if s, ok := v.(string); ok {
-				m[k] = strings.ToLower(s)
-			}
-		} else if vMap, ok := v.(map[string]any); ok {
-			lowercaseTypes(vMap)
-		} else if vList, ok := v.([]any); ok {
-			for _, item := range vList {
-				if itemMap, ok := item.(map[string]any); ok {
-					lowercaseTypes(itemMap)
-				}
-			}
-		}
-	}
+	common.LowercaseSchemaTypes(m)
 }

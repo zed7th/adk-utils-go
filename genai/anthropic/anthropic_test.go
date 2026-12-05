@@ -6,7 +6,7 @@ package anthropic
 import (
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -137,6 +137,7 @@ func TestConvertResponse_ModelVersionAndCapabilities(t *testing.T) {
 	}
 	resp, err := m.convertResponse(&anthropic.Message{
 		Model:      anthropic.Model("qwen3.8-flash"),
+		Content:    []anthropic.ContentBlockUnion{mustBlock(t, `{"type":"text","text":"ok"}`)},
 		StopReason: anthropic.StopReasonEndTurn,
 	})
 	if err != nil {

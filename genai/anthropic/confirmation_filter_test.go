@@ -42,10 +42,11 @@ func TestConvertContentToMessage_DropsADKConfirmationParts(t *testing.T) {
 	if msg == nil {
 		t.Fatal("expected a message, got nil")
 	}
-	if got, want := blockTypes(msg.Content), []string{"tool_use"}; !reflect.DeepEqual(got, want) {
+	blocks := messageBlocks(*msg)
+	if got, want := blockTypes(blocks), []string{"tool_use"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("block types = %v, want %v", got, want)
 	}
-	if got := msg.Content[0].OfToolUse.Name; got != "create_enrollment" {
+	if got := blocks[0].OfToolUse.Name; got != "create_enrollment" {
 		t.Errorf("remaining tool_use name = %q, want %q", got, "create_enrollment")
 	}
 
@@ -72,10 +73,11 @@ func TestConvertContentToMessage_DropsADKConfirmationParts(t *testing.T) {
 	if msg == nil {
 		t.Fatal("expected a message, got nil")
 	}
-	if got, want := blockTypes(msg.Content), []string{"tool_result"}; !reflect.DeepEqual(got, want) {
+	userBlocks := messageBlocks(*msg)
+	if got, want := blockTypes(userBlocks), []string{"tool_result"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("block types = %v, want %v", got, want)
 	}
-	if got := msg.Content[0].OfToolResult.ToolUseID; got != sanitizeToolID("call_real") {
+	if got := userBlocks[0].OfToolResult.ToolUseID; got != sanitizeToolID("call_real") {
 		t.Errorf("remaining tool_result ToolUseID = %q, want %q", got, sanitizeToolID("call_real"))
 	}
 }

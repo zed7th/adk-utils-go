@@ -409,3 +409,10 @@ that is the most likely way to hit this. Observed on `claude-sonnet-4-6`.
 - **请求级 `req.Config.ThinkingConfig` 覆盖**：适配器 `Config` 作为默认值，单次请求可通过 `req.Config.ThinkingConfig` 按确定性优先级覆盖（`ThinkingBudget == 0` 显式下发 `disabled`；正数 `ThinkingBudget` 在未锁定 `adaptive`/`disabled` 时覆盖 classic 预算；`ThinkingLevel` 覆盖自适应或无预算 `enabled` 模式的 `effort`，零配置适配器上自动启用 `adaptive`）。`req.Config.ThinkingConfig == nil` 时保持适配器默认，不隐式关闭思考。
 - **边缘防御 1（无预算 `enabled` + `effort` 组合）**：当调用方配置 `ThinkingModeEnabled` 且未设 `ThinkingBudgetTokens` 但设了 `ThinkingEffort` 时，通过 `param.Override` 下发纯净 `{"type":"enabled"}`（不含 `budget_tokens`）搭配强类型 `output_config.effort`，兼容 DeepSeek 原生 Messages 等不接受 `budget_tokens` 的端点。
 - **边缘防御 2（classic `budget_tokens` 与 `max_tokens` 夹紧）**：classic `enabled` 模式下若请求级覆写了较小的 `MaxOutputTokens`（如压缩摘要 `6000` 低于适配器默认预算 `8192`），自动将预算夹紧至 `max(1024, maxTokens/2)`；若 `maxTokens <= 1024` 无法容纳合法思考预算，则本次请求省略 `thinking` 块，避免触发协议 400。
+
+### D7 - 仓库瘦身、SDK 全线升大版本与三适配器基线对齐（v1.5.0）
+
+- **仓库瘦身**：移除零使用的非适配器包（`session/redis`、`memory/*`、`artifact/filesystem`、`tools/memory`、`plugin/contextguard`、`plugin/langfuse`、`examples/`）与过时的 OpenAPI 校验测试，主 `go.mod` 收敛为 4 个纯核心依赖（`adk/v2`、`genai`、`anthropic-sdk-go/v2`、`openai-go/v4`）。
+- **Anthropic SDK v2（`v2.18.0`，API `2026-10-21`）**：迁至强类型角色联合体 `MessageParam`（`OfUser`/`OfAssistant`）；按 `2026-10-21` 协议移除已废弃的 `temperature`/`top_p` 映射；支持原生 `OutputConfig.Format` 结构化输出与 `ThinkingModeBetweenTools`；补齐 `StopReasonRefusal` / `StopReasonModelContextWindowExceeded` / `StopReasonPauseTurn` 映射；`repairMessageHistory` 升级为“相邻同角色合并 + 双向孤立 `tool_use`/`tool_result` 不动点清理”，`trimFinalAssistantWhitespace` 在裁空尾消息时整条移除。
+- **OpenAI SDK v4（`v4.3.0`）**：对本机回环明文端点（未注入自定义非标准 Transport 时）自动附加 `option.WithUnsafeAllowHTTP()` 兼容本地开发与 `httptest`，远端保持 HTTPS 严格校验；`completions` 与 `responses` 统一附加 `*openai.Error` 的 `RawJSON()` 诊断体且保留 `errors.As` 链；`completions` 修复工具 Schema 并发写（深拷贝）、图文交错保序、双向孤立工具清理、`strings.Builder` 推理累加，并新增 `UseMaxCompletionTokens` 开关。
+- **三适配器统一契约**：共享 `genai/common.HTTPOptions`（各包类型别名导出）与公共工具函数；三者均补齐 `defer stream.Close()`、空流显式报错、`parseJSONArgs` / `convertToolInput` 永不返回 `nil` map、`MaxOutputTokens` / `MaxRetries` 配置与 `ThinkingBudget=0` 显式关闭思考。

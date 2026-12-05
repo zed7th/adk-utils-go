@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"google.golang.org/genai"
 )
 
@@ -19,12 +19,12 @@ import (
 func TestConvertRoleToAnthropic(t *testing.T) {
 	cases := []struct {
 		role string
-		want anthropic.MessageParamRole
+		want string
 	}{
-		{"user", anthropic.MessageParamRoleUser},
-		{"model", anthropic.MessageParamRoleAssistant},
-		{"", anthropic.MessageParamRoleUser},
-		{"system", anthropic.MessageParamRoleUser},
+		{"user", roleUser},
+		{"model", roleAssistant},
+		{"", roleUser},
+		{"system", roleUser},
 	}
 
 	for _, c := range cases {
@@ -50,6 +50,9 @@ func TestConvertStopReason(t *testing.T) {
 		{"max_tokens", anthropic.StopReasonMaxTokens, genai.FinishReasonMaxTokens},
 		{"stop_sequence", anthropic.StopReasonStopSequence, genai.FinishReasonStop},
 		{"tool_use", anthropic.StopReasonToolUse, genai.FinishReasonStop},
+		{"pause_turn", anthropic.StopReasonPauseTurn, genai.FinishReasonStop},
+		{"refusal", anthropic.StopReasonRefusal, genai.FinishReasonSafety},
+		{"model_context_window_exceeded", anthropic.StopReasonModelContextWindowExceeded, genai.FinishReasonMaxTokens},
 		{"unknown_value", anthropic.StopReason("garbage"), genai.FinishReasonUnspecified},
 		{"empty", anthropic.StopReason(""), genai.FinishReasonUnspecified},
 	}
@@ -76,6 +79,8 @@ func TestConvertToolInput(t *testing.T) {
 		{"nil", nil, map[string]any{}},
 		{"already a map", map[string]any{"a": 1}, map[string]any{"a": 1}},
 		{"raw message", json.RawMessage(`{"b":2}`), map[string]any{"b": float64(2)}},
+		{"raw json null becomes non-nil empty map", json.RawMessage(`null`), map[string]any{}},
+		{"typed nil map becomes non-nil empty map", (map[string]any)(nil), map[string]any{}},
 		{"unmarshalable input falls back to empty", make(chan int), map[string]any{}},
 	}
 

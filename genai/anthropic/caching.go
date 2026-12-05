@@ -4,7 +4,7 @@
 package anthropic
 
 import (
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // caching.go stamps Anthropic prompt-cache markers on a request.
@@ -54,7 +54,7 @@ func applyCacheControl(params *anthropic.MessageNewParams) {
 	// last block that supports cache_control. GetCacheControl returns
 	// nil for thinking/redacted-thinking blocks, which skips them.
 	for i := len(params.Messages) - 1; i >= 0; i-- {
-		if markLastCacheableBlock(params.Messages[i].Content, marker) {
+		if markLastCacheableBlock(messageBlocks(params.Messages[i]), marker) {
 			return
 		}
 	}

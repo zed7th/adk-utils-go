@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 	"google.golang.org/genai"
 )
 
@@ -225,7 +225,7 @@ func TestBuildRoleMessage(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			m := newModelForTest()
 			toolCalls := make([]openai.ChatCompletionMessageToolCallUnionParam, c.toolCalls)
-			got := m.buildRoleMessage(c.role, c.texts, nil, toolCalls, nil)
+			got := m.buildRoleMessage(c.role, c.texts, nil, false, toolCalls, nil)
 
 			if c.wantKind == "" {
 				if got != nil {
@@ -290,7 +290,7 @@ func TestBuildAssistantMessage(t *testing.T) {
 // servers).
 func TestBuildUserMessage(t *testing.T) {
 	t.Run("text only takes the simple string path", func(t *testing.T) {
-		got := buildUserMessage([]string{"hello", "world"}, nil)
+		got := buildUserMessage([]string{"hello", "world"}, nil, false)
 		if got.OfUser == nil {
 			t.Fatalf("OfUser = nil")
 		}
@@ -302,20 +302,25 @@ func TestBuildUserMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("text plus media uses the array-of-parts path", func(t *testing.T) {
-		media := []openai.ChatCompletionContentPartUnionParam{
+	t.Run("text plus media preserves interleaved order", func(t *testing.T) {
+		ordered := []openai.ChatCompletionContentPartUnionParam{
+			{OfText: &openai.ChatCompletionContentPartTextParam{Text: "before"}},
 			{OfImageURL: &openai.ChatCompletionContentPartImageParam{}},
+			{OfText: &openai.ChatCompletionContentPartTextParam{Text: "after"}},
 		}
-		got := buildUserMessage([]string{"caption"}, media)
+		got := buildUserMessage([]string{"before", "after"}, ordered, true)
 		parts := got.OfUser.Content.OfArrayOfContentParts
-		if len(parts) != 2 {
-			t.Fatalf("parts = %d, want 2", len(parts))
+		if len(parts) != 3 {
+			t.Fatalf("parts = %d, want 3", len(parts))
 		}
-		if parts[0].OfText == nil || parts[0].OfText.Text != "caption" {
-			t.Errorf("first part = %#v, want text \"caption\"", parts[0])
+		if parts[0].OfText == nil || parts[0].OfText.Text != "before" {
+			t.Errorf("first part = %#v, want text \"before\"", parts[0])
 		}
 		if parts[1].OfImageURL == nil {
 			t.Errorf("second part should be the image")
+		}
+		if parts[2].OfText == nil || parts[2].OfText.Text != "after" {
+			t.Errorf("third part = %#v, want text \"after\"", parts[2])
 		}
 	})
 }

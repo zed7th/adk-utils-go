@@ -25,11 +25,11 @@ func TestConvertContentToMessage_NilFunctionResponseBecomesEmptyObject(t *testin
 	if err != nil {
 		t.Fatalf("convertContentToMessage error: %v", err)
 	}
-	if msg == nil || len(msg.Content) != 1 {
+	if msg == nil || len(messageBlocks(*msg)) != 1 {
 		t.Fatalf("expected a message with 1 block, got %#v", msg)
 	}
 
-	wire, err := json.Marshal(msg.Content[0])
+	wire, err := json.Marshal(messageBlocks(*msg)[0])
 	if err != nil {
 		t.Fatalf("marshalling tool_result block: %v", err)
 	}

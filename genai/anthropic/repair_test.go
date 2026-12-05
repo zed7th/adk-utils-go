@@ -6,7 +6,7 @@ package anthropic
 import (
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // repairMessageHistory enforces Anthropic's invariant that every tool_use must
@@ -50,18 +50,15 @@ func TestRepairMessageHistory(t *testing.T) {
 		{
 			name: "messages without tool_use are passed through verbatim",
 			messages: []anthropic.MessageParam{
-				{Role: anthropic.MessageParamRoleUser, Content: []anthropic.ContentBlockParamUnion{textBlock("hi")}},
-				{Role: anthropic.MessageParamRoleAssistant, Content: []anthropic.ContentBlockParamUnion{textBlock("hello")}},
+				anthropic.NewUserMessage(textBlock("hi")),
+				anthropic.NewAssistantMessage(textBlock("hello")),
 			},
 			wantLen: 2,
 		},
 		{
 			name: "tool_use without any following message is dropped entirely",
 			messages: []anthropic.MessageParam{
-				{
-					Role:    anthropic.MessageParamRoleAssistant,
-					Content: []anthropic.ContentBlockParamUnion{toolUseBlock("orphan_1")},
-				},
+				anthropic.NewAssistantMessage(toolUseBlock("orphan_1")),
 			},
 			wantLen:        0,
 			wantNotPresent: []string{"orphan_1"},
@@ -69,14 +66,8 @@ func TestRepairMessageHistory(t *testing.T) {
 		{
 			name: "tool_use with matching tool_result is preserved",
 			messages: []anthropic.MessageParam{
-				{
-					Role:    anthropic.MessageParamRoleAssistant,
-					Content: []anthropic.ContentBlockParamUnion{toolUseBlock("matched")},
-				},
-				{
-					Role:    anthropic.MessageParamRoleUser,
-					Content: []anthropic.ContentBlockParamUnion{toolResultBlock("matched")},
-				},
+				anthropic.NewAssistantMessage(toolUseBlock("matched")),
+				anthropic.NewUserMessage(toolResultBlock("matched")),
 			},
 			wantLen:       2,
 			wantSurviving: []string{"matched"},
@@ -84,18 +75,12 @@ func TestRepairMessageHistory(t *testing.T) {
 		{
 			name: "mixed assistant message keeps text plus matched tool_use, drops orphan",
 			messages: []anthropic.MessageParam{
-				{
-					Role: anthropic.MessageParamRoleAssistant,
-					Content: []anthropic.ContentBlockParamUnion{
-						toolUseBlock("matched"),
-						toolUseBlock("orphan"),
-						textBlock("ran the tool"),
-					},
-				},
-				{
-					Role:    anthropic.MessageParamRoleUser,
-					Content: []anthropic.ContentBlockParamUnion{toolResultBlock("matched")},
-				},
+				anthropic.NewAssistantMessage(
+					toolUseBlock("matched"),
+					toolUseBlock("orphan"),
+					textBlock("ran the tool"),
+				),
+				anthropic.NewUserMessage(toolResultBlock("matched")),
 			},
 			wantLen:        2,
 			wantSurviving:  []string{"matched"},
@@ -138,4 +123,64 @@ func toSet(ss []string) map[string]bool {
 		out[s] = true
 	}
 	return out
+}
+
+// TestRepairMessageHistory_OrphanToolResultAndMerge 验证双向孤立 tool_result 清理与相邻同角色合并。
+func TestRepairMessageHistory_OrphanToolResultAndMerge(t *testing.T) {
+	textBlock := func(s string) anthropic.ContentBlockParamUnion { return anthropic.NewTextBlock(s) }
+	toolUseBlock := func(id string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{OfToolUse: &anthropic.ToolUseBlockParam{ID: id}}
+	}
+	toolResultBlock := func(id string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: id}}
+	}
+
+	t.Run("drops orphan tool_result with no preceding assistant", func(t *testing.T) {
+		got := repairMessageHistory([]anthropic.MessageParam{
+			anthropic.NewUserMessage(toolResultBlock("orphan")),
+		})
+		if len(got) != 0 {
+			t.Fatalf("len = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("drops orphan tool_result while keeping user text", func(t *testing.T) {
+		got := repairMessageHistory([]anthropic.MessageParam{
+			anthropic.NewAssistantMessage(toolUseBlock("ok")),
+			anthropic.NewUserMessage(
+				toolResultBlock("ok"),
+				toolResultBlock("stale"),
+				textBlock("next"),
+			),
+		})
+		if len(got) != 2 {
+			t.Fatalf("len = %d, want 2", len(got))
+		}
+		ids := extractToolResultIDs(got[1])
+		if len(ids) != 1 || ids[0] != "ok" {
+			t.Fatalf("surviving tool_result IDs = %v, want [ok]", ids)
+		}
+		blocks := messageBlocks(got[1])
+		if len(blocks) != 2 || blocks[1].OfText.Text != "next" {
+			t.Fatalf("unexpected user content blocks: %#v", blocks)
+		}
+	})
+
+	t.Run("merges adjacent user messages after dropping orphan assistant turn", func(t *testing.T) {
+		got := repairMessageHistory([]anthropic.MessageParam{
+			anthropic.NewUserMessage(textBlock("first")),
+			anthropic.NewAssistantMessage(toolUseBlock("orphan")),
+			anthropic.NewUserMessage(textBlock("second")),
+		})
+		if len(got) != 1 {
+			t.Fatalf("len = %d, want 1 merged user message", len(got))
+		}
+		blocks := messageBlocks(got[0])
+		if messageRole(got[0]) != roleUser || len(blocks) != 2 {
+			t.Fatalf("unexpected merged message: %#v", got[0])
+		}
+		if blocks[0].OfText.Text != "first" || blocks[1].OfText.Text != "second" {
+			t.Fatalf("merged texts = [%q, %q], want [first, second]", blocks[0].OfText.Text, blocks[1].OfText.Text)
+		}
+	})
 }

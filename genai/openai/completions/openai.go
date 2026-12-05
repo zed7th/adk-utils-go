@@ -10,20 +10,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
-	"mime"
-	"net/http"
 	"strings"
 	"sync"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/shared"
 	"github.com/zed7th/adk-utils-go/genai/common"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -36,13 +33,19 @@ var (
 )
 
 // OpenAI enforces a 40-character limit on tool_call_id fields.
-const maxToolCallIDLength = 40
+const (
+	maxToolCallIDLength  = 40
+	maxToolCallIDEntries = 10000
+)
 
 // Model implements model.LLM using the official OpenAI Go SDK.
 // Works with OpenAI API and compatible providers (Ollama, vLLM, etc.).
 type Model struct {
-	client    *openai.Client
-	modelName string
+	client                 *openai.Client
+	modelName              string
+	maxOutputTokens        int
+	useMaxCompletionTokens bool
+	promptCacheKey         string
 
 	// dialect carries the provider-specific behaviour this model opts into.
 	// Nil means OpenAI-pure: nothing is read, sent or reshaped beyond the
@@ -72,11 +75,8 @@ type Model struct {
 	toolCallIDMapMu sync.RWMutex
 }
 
-// HTTPOptions holds optional HTTP-level configuration for the OpenAI client.
-type HTTPOptions struct {
-	Client  *http.Client
-	Headers http.Header
-}
+// HTTPOptions 复用 genai/common 的统一 HTTP 传输层配置（类型别名保持调用方源码兼容）。
+type HTTPOptions = common.HTTPOptions
 
 // Config holds the configuration for creating an OpenAI Model.
 type Config struct {
@@ -87,7 +87,16 @@ type Config struct {
 	BaseURL string
 	// ModelName specifies which model to use (e.g., "gpt-4o", "qwen3:8b").
 	ModelName string
-	// HTTPOptions holds optional HTTP-level overrides (e.g. extra headers).
+	// MaxOutputTokens 适配器默认的单次输出 token 上限；单次请求设置 req.Config.MaxOutputTokens > 0 时可覆盖。
+	MaxOutputTokens int
+	// UseMaxCompletionTokens 为 true 时改用新版 max_completion_tokens 字段（适配 OpenAI o 系列/gpt-5 等推理模型），
+	// 默认 false 继续使用 max_tokens 以兼容 Ollama / vLLM / DeepSeek 等旧兼容端点。
+	UseMaxCompletionTokens bool
+	// PromptCacheKey 可选，透传 OpenAI Prompt Cache 粘性路由键，提升长对话缓存命中率。
+	PromptCacheKey string
+	// MaxRetries 可选，控制底层 SDK 在可重试错误上的最大重试次数；为 nil 时遵循 SDK 默认策略。
+	MaxRetries *int
+	// HTTPOptions holds optional HTTP-level overrides (e.g. extra headers or shared *http.Client).
 	HTTPOptions HTTPOptions
 	// Dialect layers provider-specific wire behaviour onto the adapter:
 	// reasoning fields on ingest and egress, tool_call_id shapes, usage
@@ -137,6 +146,12 @@ func New(cfg Config) *Model {
 	if cfg.HTTPOptions.Client != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPOptions.Client))
 	}
+	if cfg.MaxRetries != nil {
+		opts = append(opts, option.WithMaxRetries(*cfg.MaxRetries))
+	}
+	if common.ShouldAllowLoopbackHTTP(cfg.BaseURL, cfg.HTTPOptions.Client) {
+		opts = append(opts, option.WithUnsafeAllowHTTP())
+	}
 	for k, vals := range cfg.HTTPOptions.Headers {
 		for _, v := range vals {
 			opts = append(opts, option.WithHeaderAdd(k, v))
@@ -178,12 +193,15 @@ func New(cfg Config) *Model {
 	}
 
 	m := &Model{
-		client:          &client,
-		modelName:       cfg.ModelName,
-		dialect:         cfg.Dialect,
-		reasoningEgress: reasoningEgress,
-		extraBody:       extraBody,
-		toolCallIDMap:   make(map[string]string),
+		client:                 &client,
+		modelName:              cfg.ModelName,
+		maxOutputTokens:        cfg.MaxOutputTokens,
+		useMaxCompletionTokens: cfg.UseMaxCompletionTokens,
+		promptCacheKey:         cfg.PromptCacheKey,
+		dialect:                cfg.Dialect,
+		reasoningEgress:        reasoningEgress,
+		extraBody:              extraBody,
+		toolCallIDMap:          make(map[string]string),
 	}
 	// Capabilities are asserted once here so the conversion path only nil
 	// checks. A dialect picks exactly the areas it needs.
@@ -228,7 +246,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 
 		resp, err := m.client.Chat.Completions.New(ctx, params)
 		if err != nil {
-			yield(nil, err)
+			yield(nil, wrapOpenAIError(err))
 			return
 		}
 
@@ -253,6 +271,8 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		stream := m.client.Chat.Completions.NewStreaming(ctx, params)
+		// 显式关闭流式响应体，避免调用方提前退出迭代或中途取消导致连接泄漏。
+		defer stream.Close()
 		acc := openai.ChatCompletionAccumulator{}
 		// Reasoning is accumulated here rather than read back off acc at the
 		// end: the SDK accumulator merges chunks field by field and keeps no
@@ -313,7 +333,13 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		if err := stream.Err(); err != nil {
-			yield(nil, err)
+			yield(nil, wrapOpenAIError(err))
+			return
+		}
+
+		// 空流防御：网关返回 200 空 SSE 体时显式报错，避免静默持久化空 assistant 回合。
+		if len(acc.Choices) == 0 && (reasoningAcc == nil || len(reasoningAcc.Parts()) == 0) {
+			yield(nil, ErrNoChoicesInResponse)
 			return
 		}
 
@@ -379,29 +405,42 @@ func (m *Model) buildChatCompletionParams(req *model.LLMRequest, stream bool) (o
 	var messages []openai.ChatCompletionMessageParamUnion
 
 	// Add system instruction
-	if req.Config != nil && req.Config.SystemInstruction != nil {
+	if req != nil && req.Config != nil && req.Config.SystemInstruction != nil {
 		if text := extractText(req.Config.SystemInstruction); text != "" {
 			messages = append(messages, openai.SystemMessage(text))
 		}
 	}
 
 	// Convert conversation messages
-	for _, content := range req.Contents {
-		msgs, err := m.convertContentToMessages(content)
-		if err != nil {
-			return openai.ChatCompletionNewParams{}, err
+	if req != nil {
+		for _, content := range req.Contents {
+			msgs, err := m.convertContentToMessages(content)
+			if err != nil {
+				return openai.ChatCompletionNewParams{}, err
+			}
+			messages = append(messages, msgs...)
 		}
-		messages = append(messages, msgs...)
 	}
+
+	// 双向清理孤立 tool_call 与孤立 tool message（与 Anthropic / Responses 适配器行为对齐）。
+	messages = repairChatMessages(messages)
 
 	params := openai.ChatCompletionNewParams{
 		Model:    openai.ChatModel(m.modelName),
 		Messages: messages,
 	}
 
-	// Apply optional configuration
-	if req.Config != nil {
-		m.applyGenerationConfig(&params, req.Config)
+	if m.promptCacheKey != "" {
+		params.PromptCacheKey = openai.String(m.promptCacheKey)
+	}
+
+	// Apply optional configuration (含适配器默认 MaxOutputTokens，单次请求可覆盖)
+	var cfg *genai.GenerateContentConfig
+	if req != nil {
+		cfg = req.Config
+	}
+	if err := m.applyGenerationConfig(&params, cfg); err != nil {
+		return openai.ChatCompletionNewParams{}, err
 	}
 
 	// Streaming requests opt into the final usage chunk. Without
@@ -431,12 +470,24 @@ func (m *Model) buildChatCompletionParams(req *model.LLMRequest, stream bool) (o
 }
 
 // applyGenerationConfig applies optional generation settings to the request params.
-func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cfg *genai.GenerateContentConfig) {
+func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cfg *genai.GenerateContentConfig) error {
+	maxTokens := int64(m.maxOutputTokens)
+	if cfg != nil && cfg.MaxOutputTokens > 0 {
+		maxTokens = int64(cfg.MaxOutputTokens)
+	}
+	if maxTokens > 0 {
+		if m.useMaxCompletionTokens {
+			params.MaxCompletionTokens = openai.Int(maxTokens)
+		} else {
+			params.MaxTokens = openai.Int(maxTokens)
+		}
+	}
+	if cfg == nil {
+		return nil
+	}
+
 	if cfg.Temperature != nil {
 		params.Temperature = openai.Float(float64(*cfg.Temperature))
-	}
-	if cfg.MaxOutputTokens > 0 {
-		params.MaxTokens = openai.Int(int64(cfg.MaxOutputTokens))
 	}
 	if cfg.TopP != nil {
 		params.TopP = openai.Float(float64(*cfg.TopP))
@@ -453,14 +504,12 @@ func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cf
 		}
 	}
 
-	// Reasoning effort: the dialect owns the mapping when it implements
-	// one. The native knob varies by provider (OpenRouter's effort lives in
-	// a reasoning object at the request root, vLLM and Qwen use
-	// enable_thinking), so one typed field cannot serve them all. Without
-	// a mapper the typed OpenAI field is used.
+	// Reasoning effort: 支持 ThinkingBudget=0 显式关闭思考（无自定义 ThinkingMapper 时下发 none）。
 	if cfg.ThinkingConfig != nil {
 		if m.thinkingMapper != nil {
 			m.thinkingMapper.ApplyThinkingLevel(params, cfg.ThinkingConfig.ThinkingLevel)
+		} else if cfg.ThinkingConfig.ThinkingBudget != nil && *cfg.ThinkingConfig.ThinkingBudget == 0 {
+			params.ReasoningEffort = shared.ReasoningEffortNone
 		} else {
 			params.ReasoningEffort = convertThinkingLevel(cfg.ThinkingConfig.ThinkingLevel)
 		}
@@ -475,40 +524,32 @@ func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cf
 
 	// Structured output with schema
 	if cfg.ResponseSchema != nil {
-		if schemaMap, err := convertSchema(cfg.ResponseSchema); err == nil {
-			params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
-				OfJSONSchema: &openai.ResponseFormatJSONSchemaParam{
-					JSONSchema: openai.ResponseFormatJSONSchemaJSONSchemaParam{
-						Name:        "response",
-						Description: openai.String(cfg.ResponseSchema.Description),
-						Schema:      schemaMap,
-						Strict:      openai.Bool(true),
-					},
+		schemaMap, err := convertSchema(cfg.ResponseSchema)
+		if err != nil {
+			return fmt.Errorf("failed to convert response schema: %w", err)
+		}
+		params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
+			OfJSONSchema: &openai.ResponseFormatJSONSchemaParam{
+				JSONSchema: openai.ResponseFormatJSONSchemaJSONSchemaParam{
+					Name:        "response",
+					Description: openai.String(cfg.ResponseSchema.Description),
+					Schema:      schemaMap,
+					Strict:      openai.Bool(true),
 				},
-			}
+			},
 		}
 	}
 
 	// Tools
 	if len(cfg.Tools) > 0 {
-		if tools, err := m.convertTools(cfg.Tools); err == nil {
-			params.Tools = tools
+		tools, err := m.convertTools(cfg.Tools)
+		if err != nil {
+			return fmt.Errorf("failed to convert tools: %w", err)
 		}
+		params.Tools = tools
 	}
 
 	// ToolConfig -> tool_choice
-	//
-	// Maps genai.FunctionCallingConfig.Mode to OpenAI's tool_choice:
-	//   ModeAuto -> "auto"   (default behaviour; model may or may not call a tool)
-	//   ModeAny  -> "required" (model MUST call a tool; use for agentic loops
-	//                         that can't handle a plain-text reply)
-	//   ModeNone -> "none"   (tools disabled for this call even if provided)
-	//
-	// When AllowedFunctionNames is set with ModeAny, OpenAI's equivalent is a
-	// named function choice - we pick the first name since OpenAI's
-	// tool_choice accepts only one specific function, not a list. Callers who
-	// need a multi-function allowlist should rely on ModeAny plus prompt-level
-	// instructions to pick within the allowed set.
 	if cfg.ToolConfig != nil && cfg.ToolConfig.FunctionCallingConfig != nil {
 		fcc := cfg.ToolConfig.FunctionCallingConfig
 		switch fcc.Mode {
@@ -528,37 +569,44 @@ func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cf
 					},
 				)
 			} else {
+				if len(fcc.AllowedFunctionNames) > 1 {
+					slog.Warn("openai/completions: tool_choice does not support multiple allowed function names; falling back to required",
+						"model", m.modelName,
+						"allowed_count", len(fcc.AllowedFunctionNames),
+					)
+				}
 				params.ToolChoice = openai.ChatCompletionToolChoiceOptionUnionParam{
 					OfAuto: openai.String("required"),
 				}
 			}
 		}
 	}
+	return nil
 }
 
 // convertContentToMessages converts a genai.Content into OpenAI message format.
 // Handles text, images, audio, files, function calls, and function responses.
+// 含多模态内容时严格保留原始图文交错顺序（无媒体时仍走纯字符串路径兼容旧服务端，见 O5）。
 func (m *Model) convertContentToMessages(content *genai.Content) ([]openai.ChatCompletionMessageParamUnion, error) {
+	if content == nil {
+		return nil, nil
+	}
 	var messages []openai.ChatCompletionMessageParamUnion
 	var textParts []string
 	var thoughts []*genai.Part
 	var toolCalls []openai.ChatCompletionMessageToolCallUnionParam
-	var mediaParts []openai.ChatCompletionContentPartUnionParam
+	var orderedParts []openai.ChatCompletionContentPartUnionParam
+	hasMedia := false
 
 	for _, part := range content.Parts {
+		if part == nil {
+			continue
+		}
 		switch {
-		// Reasoning is collected apart from the reply text: merging the two
-		// into content hides the chain of thought inside the answer and
-		// leaves out the field the strict thinking providers require to be
-		// echoed back. This branch comes first because a thought Part also
-		// carries its text in Text.
 		case part.Thought:
 			thoughts = append(thoughts, part)
 
 		case part.FunctionResponse != nil:
-			// Skip ADK internal framework parts (HITL confirmation
-			// protocol): upstream providers reject them as undeclared
-			// tool messages.
 			if common.IsADKInternalCall(part.FunctionResponse.Name) {
 				continue
 			}
@@ -590,47 +638,37 @@ func (m *Model) convertContentToMessages(content *genai.Content) ([]openai.ChatC
 
 		case part.Text != "":
 			textParts = append(textParts, part.Text)
+			orderedParts = append(orderedParts, openai.ChatCompletionContentPartUnionParam{
+				OfText: &openai.ChatCompletionContentPartTextParam{Text: part.Text},
+			})
 
 		case part.InlineData != nil:
 			p, err := convertInlineDataToPart(part.InlineData)
 			if err != nil {
 				return nil, err
 			}
-			mediaParts = append(mediaParts, *p)
+			hasMedia = true
+			orderedParts = append(orderedParts, *p)
 
 		case part.FileData != nil:
 			p, err := convertFileDataToPart(part.FileData)
 			if err != nil {
 				return nil, err
 			}
-			mediaParts = append(mediaParts, *p)
+			hasMedia = true
+			orderedParts = append(orderedParts, *p)
 		}
 	}
 
-	// Reasoning only belongs to an assistant turn. ADK's contents processor
-	// rewrites events authored by a different agent as user-role "For
-	// context:" content and passes non-text parts through verbatim, so a
-	// thought Part can legitimately arrive under a user role; that reasoning
-	// belongs to another conversation, and no provider accepts it on a user
-	// message, so it is dropped.
 	var reasoningExtra map[string]any
 	if convertRole(content.Role) == "assistant" && len(thoughts) > 0 {
 		switch m.reasoningEgress {
 		case ReasoningEgressThinkTags:
-			// The reasoning becomes part of content, ahead of the reply,
-			// which is the order the model produced it in. A new slice keeps
-			// the converter read-only over its input. A thought Part without
-			// readable text, an encrypted block's Part, contributes nothing.
 			if text := thoughtTextFor(thoughts); text != "" {
 				textParts = append([]string{"<think>\n" + text + "\n</think>"}, textParts...)
 			}
 		case ReasoningEgressOmit:
-			// Nothing to send, in any shape.
 		default:
-			// Native mode delegates the wire shape to the dialect. A dialect
-			// without an encoder degrades to think tags: the trace survives
-			// in content instead of being dropped, which a session replayed
-			// against a closed-schema backend still tolerates.
 			if m.reasoningEncoder != nil {
 				reasoningExtra = m.reasoningEncoder.EncodeReasoning(thoughts)
 			} else if text := thoughtTextFor(thoughts); text != "" {
@@ -639,11 +677,8 @@ func (m *Model) convertContentToMessages(content *genai.Content) ([]openai.ChatC
 		}
 	}
 
-	// Reasoning alone does not produce a message: an assistant message with
-	// neither content nor tool_calls is not a valid Chat Completions message,
-	// and there is no other turn to attach the field to.
-	if len(textParts) > 0 || len(mediaParts) > 0 || len(toolCalls) > 0 {
-		msg := m.buildRoleMessage(content.Role, textParts, mediaParts, toolCalls, reasoningExtra)
+	if len(textParts) > 0 || hasMedia || len(toolCalls) > 0 {
+		msg := m.buildRoleMessage(content.Role, textParts, orderedParts, hasMedia, toolCalls, reasoningExtra)
 		if msg != nil {
 			messages = append(messages, *msg)
 		}
@@ -653,12 +688,10 @@ func (m *Model) convertContentToMessages(content *genai.Content) ([]openai.ChatC
 }
 
 // buildRoleMessage creates the appropriate message type based on role.
-// reasoningExtra is only meaningful for the assistant role; the other roles
-// have no field to carry it.
-func (m *Model) buildRoleMessage(role string, texts []string, media []openai.ChatCompletionContentPartUnionParam, toolCalls []openai.ChatCompletionMessageToolCallUnionParam, reasoningExtra map[string]any) *openai.ChatCompletionMessageParamUnion {
+func (m *Model) buildRoleMessage(role string, texts []string, orderedParts []openai.ChatCompletionContentPartUnionParam, hasMedia bool, toolCalls []openai.ChatCompletionMessageToolCallUnionParam, reasoningExtra map[string]any) *openai.ChatCompletionMessageParamUnion {
 	switch convertRole(role) {
 	case "user":
-		return buildUserMessage(texts, media)
+		return buildUserMessage(texts, orderedParts, hasMedia)
 	case "assistant":
 		return buildAssistantMessage(texts, toolCalls, reasoningExtra)
 	case "system":
@@ -668,25 +701,17 @@ func (m *Model) buildRoleMessage(role string, texts []string, media []openai.Cha
 	return nil
 }
 
-// buildUserMessage creates a user message, with multi-part support for media.
-func buildUserMessage(texts []string, media []openai.ChatCompletionContentPartUnionParam) *openai.ChatCompletionMessageParamUnion {
-	if len(media) == 0 {
+// buildUserMessage creates a user message, with multi-part support preserving interleaved text/media order.
+func buildUserMessage(texts []string, orderedParts []openai.ChatCompletionContentPartUnionParam, hasMedia bool) *openai.ChatCompletionMessageParamUnion {
+	if !hasMedia {
 		msg := openai.UserMessage(joinTexts(texts))
 		return &msg
 	}
 
-	var parts []openai.ChatCompletionContentPartUnionParam
-	for _, text := range texts {
-		parts = append(parts, openai.ChatCompletionContentPartUnionParam{
-			OfText: &openai.ChatCompletionContentPartTextParam{Text: text},
-		})
-	}
-	parts = append(parts, media...)
-
 	return &openai.ChatCompletionMessageParamUnion{
 		OfUser: &openai.ChatCompletionUserMessageParam{
 			Content: openai.ChatCompletionUserMessageParamContentUnion{
-				OfArrayOfContentParts: parts,
+				OfArrayOfContentParts: orderedParts,
 			},
 		},
 	}
@@ -799,31 +824,18 @@ func (m *Model) convertTools(genaiTools []*genai.Tool) ([]openai.ChatCompletionT
 }
 
 // convertToFunctionParams converts various parameter types to OpenAI format.
-// OpenAI requires object schemas to have a "properties" field, even if empty.
+// 一律经 common.DeepCopySchema 深拷贝，避免并发请求就地修改调用方的共享 map（D2）。
 func convertToFunctionParams(params any) shared.FunctionParameters {
 	if params == nil {
 		return nil
 	}
 
-	var m map[string]any
-
-	// Direct map
-	if dm, ok := params.(map[string]any); ok {
-		m = dm
-	} else {
-		// Convert via JSON for other types (e.g., *jsonschema.Schema)
-		jsonBytes, err := json.Marshal(params)
-		if err != nil {
-			return nil
-		}
-		if json.Unmarshal(jsonBytes, &m) != nil {
-			return nil
-		}
+	m := common.DeepCopySchema(params)
+	if m == nil {
+		return nil
 	}
 
-	// Standardise types to lowercase for JSON schema compliance
 	lowercaseTypes(m)
-	// OpenAI requires "properties" for object types
 	ensureObjectProperties(m)
 
 	return shared.FunctionParameters(m)
@@ -857,68 +869,13 @@ func ensureObjectProperties(schema map[string]any) {
 	}
 }
 
-// lowercaseTypes recursively traverses a JSON schema map and lowercases all "type" fields
-// to comply with standard JSON schema validation.
 func lowercaseTypes(m map[string]any) {
-	for k, v := range m {
-		if k == "type" {
-			if s, ok := v.(string); ok {
-				m[k] = strings.ToLower(s)
-			}
-		} else if vMap, ok := v.(map[string]any); ok {
-			lowercaseTypes(vMap)
-		} else if vList, ok := v.([]any); ok {
-			for _, item := range vList {
-				if itemMap, ok := item.(map[string]any); ok {
-					lowercaseTypes(itemMap)
-				}
-			}
-		}
-	}
+	common.LowercaseSchemaTypes(m)
 }
 
 // convertSchema recursively converts a genai.Schema to OpenAI JSON schema format.
 func convertSchema(schema *genai.Schema) (map[string]any, error) {
-	if schema == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}, nil
-	}
-
-	result := make(map[string]any)
-
-	if schema.Type != genai.TypeUnspecified {
-		result["type"] = schemaTypeToString(schema.Type)
-	}
-	if schema.Description != "" {
-		result["description"] = schema.Description
-	}
-	if len(schema.Required) > 0 {
-		result["required"] = schema.Required
-	}
-	if len(schema.Enum) > 0 {
-		result["enum"] = schema.Enum
-	}
-
-	if len(schema.Properties) > 0 {
-		props := make(map[string]any)
-		for name, propSchema := range schema.Properties {
-			converted, err := convertSchema(propSchema)
-			if err != nil {
-				return nil, err
-			}
-			props[name] = converted
-		}
-		result["properties"] = props
-	}
-
-	if schema.Items != nil {
-		items, err := convertSchema(schema.Items)
-		if err != nil {
-			return nil, err
-		}
-		result["items"] = items
-	}
-
-	return result, nil
+	return common.ConvertGenAISchema(schema)
 }
 
 // normalizeToolCallID produces the wire shape the provider accepts for tool
@@ -930,9 +887,7 @@ func (m *Model) normalizeToolCallID(id string) string {
 	if m.toolIDNormalizer != nil {
 		normalized := m.toolIDNormalizer.NormalizeToolID(id)
 		if normalized != id {
-			m.toolCallIDMapMu.Lock()
-			m.toolCallIDMap[normalized] = id
-			m.toolCallIDMapMu.Unlock()
+			m.recordToolCallID(normalized, id)
 		}
 		return normalized
 	}
@@ -943,12 +898,18 @@ func (m *Model) normalizeToolCallID(id string) string {
 
 	hash := sha256.Sum256([]byte(id))
 	shortID := "tc_" + hex.EncodeToString(hash[:])[:maxToolCallIDLength-3]
-
-	m.toolCallIDMapMu.Lock()
-	m.toolCallIDMap[shortID] = id
-	m.toolCallIDMapMu.Unlock()
-
+	m.recordToolCallID(shortID, id)
 	return shortID
+}
+
+// recordToolCallID 写入 wireID -> originalID 映射，超过上限时重置避免长驻服务无限涨内存。
+func (m *Model) recordToolCallID(wireID, originalID string) {
+	m.toolCallIDMapMu.Lock()
+	if len(m.toolCallIDMap) >= maxToolCallIDEntries {
+		clear(m.toolCallIDMap)
+	}
+	m.toolCallIDMap[wireID] = originalID
+	m.toolCallIDMapMu.Unlock()
 }
 
 // denormalizeToolCallID restores the original ID from a wire one.
@@ -1052,16 +1013,76 @@ func convertFileDataToPart(data *genai.FileData) (*openai.ChatCompletionContentP
 	}
 }
 
-// normalizeMIMEType strips parameters from a MIME string ("image/png;
-// charset=utf-8" becomes "image/png") so the converters match on the media
-// type alone. Malformed strings come back unchanged and fail the match with
-// the caller's input in the error.
 func normalizeMIMEType(mimeType string) string {
-	mediaType, _, err := mime.ParseMediaType(mimeType)
-	if err != nil {
-		return mimeType
+	return common.NormalizeMIMEType(mimeType)
+}
+
+// repairChatMessages 双向清理未配对的 tool_call 与孤立 tool 消息：
+// assistant 的 tool_call 必须有后续对应 tool 消息，反之亦然，避免中断/压缩历史触发 400。
+func repairChatMessages(messages []openai.ChatCompletionMessageParamUnion) []openai.ChatCompletionMessageParamUnion {
+	if len(messages) == 0 {
+		return messages
 	}
-	return mediaType
+	calls := make(map[string]bool)
+	results := make(map[string]bool)
+	for _, msg := range messages {
+		if msg.OfAssistant != nil {
+			for _, tc := range msg.OfAssistant.ToolCalls {
+				if tc.OfFunction != nil && tc.OfFunction.ID != "" {
+					calls[tc.OfFunction.ID] = true
+				}
+			}
+		}
+		if msg.OfTool != nil && msg.OfTool.ToolCallID != "" {
+			results[msg.OfTool.ToolCallID] = true
+		}
+	}
+
+	out := make([]openai.ChatCompletionMessageParamUnion, 0, len(messages))
+	for _, msg := range messages {
+		if msg.OfTool != nil {
+			if msg.OfTool.ToolCallID != "" && !calls[msg.OfTool.ToolCallID] {
+				continue
+			}
+			out = append(out, msg)
+			continue
+		}
+		if msg.OfAssistant != nil && len(msg.OfAssistant.ToolCalls) > 0 {
+			kept := make([]openai.ChatCompletionMessageToolCallUnionParam, 0, len(msg.OfAssistant.ToolCalls))
+			for _, tc := range msg.OfAssistant.ToolCalls {
+				if tc.OfFunction != nil && tc.OfFunction.ID != "" && !results[tc.OfFunction.ID] {
+					continue
+				}
+				kept = append(kept, tc)
+			}
+			if len(kept) != len(msg.OfAssistant.ToolCalls) {
+				cloned := *msg.OfAssistant
+				cloned.ToolCalls = kept
+				hasText := cloned.Content.OfString.Valid() && cloned.Content.OfString.Value != ""
+				if !hasText && len(cloned.ToolCalls) == 0 {
+					continue
+				}
+				out = append(out, openai.ChatCompletionMessageParamUnion{OfAssistant: &cloned})
+				continue
+			}
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+// wrapOpenAIError 为 openai-go *openai.Error 附加原始响应体（RawJSON），
+// 保留 errors.As[*openai.Error] 错误链，让日志与调用方直接看到上游审核/参数错误原文。
+func wrapOpenAIError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*openai.Error](err); ok {
+		if raw := apiErr.RawJSON(); raw != "" && !strings.Contains(err.Error(), raw) {
+			return fmt.Errorf("%w %s", err, raw)
+		}
+	}
+	return err
 }
 
 // convertUsageMetadata converts OpenAI usage stats to genai format.
@@ -1114,6 +1135,8 @@ func convertFinishReason(reason string) genai.FinishReason {
 // convertThinkingLevel maps genai thinking levels to OpenAI reasoning effort.
 func convertThinkingLevel(level genai.ThinkingLevel) shared.ReasoningEffort {
 	switch level {
+	case genai.ThinkingLevelMinimal:
+		return shared.ReasoningEffortMinimal
 	case genai.ThinkingLevelLow:
 		return shared.ReasoningEffortLow
 	case genai.ThinkingLevelHigh:
@@ -1123,49 +1146,19 @@ func convertThinkingLevel(level genai.ThinkingLevel) shared.ReasoningEffort {
 	}
 }
 
-// schemaTypeToString converts genai.Type to JSON schema type string.
 func schemaTypeToString(t genai.Type) string {
-	types := map[genai.Type]string{
-		genai.TypeString:  "string",
-		genai.TypeNumber:  "number",
-		genai.TypeInteger: "integer",
-		genai.TypeBoolean: "boolean",
-		genai.TypeArray:   "array",
-		genai.TypeObject:  "object",
-	}
-	if s, ok := types[t]; ok {
-		return s
-	}
-	return "string"
+	return common.SchemaTypeToString(t)
 }
 
-// extractText extracts all text parts from a Content and joins them.
 func extractText(content *genai.Content) string {
-	if content == nil {
-		return ""
-	}
-	var texts []string
-	for _, part := range content.Parts {
-		if part.Text != "" {
-			texts = append(texts, part.Text)
-		}
-	}
-	return joinTexts(texts)
+	return common.ExtractText(content)
 }
 
-// joinTexts joins multiple text strings with newlines.
 func joinTexts(texts []string) string {
-	return strings.Join(texts, "\n")
+	return common.JoinTexts(texts)
 }
 
-// parseJSONArgs parses a JSON string into a map. Returns empty map on error.
+// parseJSONArgs parses a JSON string into a non-nil map. Empty string, literal "null", or invalid JSON become empty map.
 func parseJSONArgs(argsJSON string) map[string]any {
-	if argsJSON == "" {
-		return make(map[string]any)
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return make(map[string]any)
-	}
-	return args
+	return common.ParseToolArgsLenient(argsJSON)
 }

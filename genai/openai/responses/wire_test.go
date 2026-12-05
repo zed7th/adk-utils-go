@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/openai/openai-go/v4"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -196,13 +198,13 @@ func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // A custom HTTP client injected through HTTPOptions must carry the request:
 // consumers rely on it for OAuth transports, proxies, and test servers.
 func TestCustomHTTPClientIsUsed(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, minimalResponseJSON)
 	}))
 	defer srv.Close()
 
-	transport := &countingTransport{base: http.DefaultTransport}
+	transport := &countingTransport{base: srv.Client().Transport}
 	m := New(Config{
 		BaseURL:     srv.URL,
 		APIKey:      "test-key",
@@ -417,7 +419,7 @@ func TestStreamBodyClosed(t *testing.T) {
 	m := New(Config{
 		APIKey:      "test-key",
 		ModelName:   "gpt-test",
-		BaseURL:     "http://fake.local",
+		BaseURL:     "https://fake.local",
 		HTTPOptions: HTTPOptions{Client: &http.Client{Transport: &sseTransport{payload: payload, closed: &closed}}},
 	})
 
@@ -1025,5 +1027,86 @@ func TestWireBody_StreamEmptyIsAnError(t *testing.T) {
 	}
 	if !errors.Is(streamErr, ErrNoConsumableOutput) {
 		t.Errorf("err = %v, want ErrNoConsumableOutput", streamErr)
+	}
+}
+
+// TestWireBody_ConfigDefaultsAndDisableReasoning 验证 Config.MaxOutputTokens / PromptCacheKey 与 ThinkingBudget=0。
+func TestWireBody_ConfigDefaultsAndDisableReasoning(t *testing.T) {
+	var captured []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, minimalResponseJSON)
+	}))
+	defer srv.Close()
+
+	zero := int32(0)
+	m := New(Config{
+		BaseURL:         srv.URL,
+		APIKey:          "test-key",
+		ModelName:       "gpt-5.4",
+		MaxOutputTokens: 16000,
+		PromptCacheKey:  "sess-99",
+	})
+	req := &model.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			ThinkingConfig: &genai.ThinkingConfig{
+				ThinkingBudget:  &zero,
+				IncludeThoughts: true,
+			},
+		},
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+	}
+	for _, err := range m.GenerateContent(context.Background(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent: %v", err)
+		}
+	}
+	var body map[string]any
+	if err := json.Unmarshal(captured, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["max_output_tokens"] != float64(16000) {
+		t.Errorf("max_output_tokens = %v, want 16000", body["max_output_tokens"])
+	}
+	if body["prompt_cache_key"] != "sess-99" {
+		t.Errorf("prompt_cache_key = %v, want sess-99", body["prompt_cache_key"])
+	}
+	reasoning, _ := body["reasoning"].(map[string]any)
+	if reasoning["effort"] != "none" {
+		t.Errorf("reasoning.effort = %v, want none", reasoning["effort"])
+	}
+	if _, hasSummary := reasoning["summary"]; hasSummary {
+		t.Errorf("disabled reasoning must not request summary, got %v", reasoning)
+	}
+}
+
+// TestUpstreamErrorIncludesRawBody 验证 Responses 适配器同样保留上游 *openai.Error 响应体与错误链。
+func TestUpstreamErrorIncludesRawBody(t *testing.T) {
+	const rawBody = `{"error":{"message":"rejected","code":"moderation_blocked"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-should-retry", "false")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, rawBody)
+	}))
+	defer srv.Close()
+
+	m := New(Config{BaseURL: srv.URL, APIKey: "test-key", ModelName: "gpt-test"})
+	var gotErr error
+	for _, err := range m.GenerateContent(context.Background(), &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+	}, false) {
+		gotErr = err
+	}
+	if gotErr == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(gotErr.Error(), "moderation_blocked") {
+		t.Fatalf("error = %q, want upstream body included", gotErr.Error())
+	}
+	apiErr, ok := errors.AsType[*openai.Error](gotErr)
+	if !ok || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("errors.As[*openai.Error] failed: ok=%v err=%v", ok, apiErr)
 	}
 }

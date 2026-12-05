@@ -41,19 +41,17 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"mime"
-	"net/http"
 	"os"
 	"path"
 	"slices"
 	"sort"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 	"github.com/zed7th/adk-utils-go/genai/common"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -74,19 +72,18 @@ var (
 
 // Model implements model.LLM using the OpenAI Responses API.
 type Model struct {
-	client    *openai.Client
-	modelName string
+	client          *openai.Client
+	modelName       string
+	maxOutputTokens int
+	promptCacheKey  string
 	// origin fingerprints the channel (base URL, API key, model) this Model
 	// talks to. Encrypted reasoning content is only replayed to the channel
 	// that produced it; see the package documentation.
 	origin string
 }
 
-// HTTPOptions holds optional HTTP-level configuration for the OpenAI client.
-type HTTPOptions struct {
-	Client  *http.Client
-	Headers http.Header
-}
+// HTTPOptions 复用 genai/common 的统一 HTTP 传输层配置（类型别名保持调用方源码兼容）。
+type HTTPOptions = common.HTTPOptions
 
 // Config holds the configuration for creating a Responses API Model.
 type Config struct {
@@ -96,7 +93,13 @@ type Config struct {
 	BaseURL string
 	// ModelName specifies which model to use (e.g., "gpt-4o", "gpt-5.4").
 	ModelName string
-	// HTTPOptions holds optional HTTP-level overrides (e.g. extra headers).
+	// MaxOutputTokens 适配器默认的单次输出 token 上限；单次请求设置 req.Config.MaxOutputTokens > 0 时可覆盖。
+	MaxOutputTokens int
+	// PromptCacheKey 可选，透传 OpenAI Prompt Cache 粘性路由键，提升长对话缓存命中率。
+	PromptCacheKey string
+	// MaxRetries 可选，控制底层 SDK 在可重试错误上的最大重试次数；为 nil 时遵循 SDK 默认策略。
+	MaxRetries *int
+	// HTTPOptions holds optional HTTP-level overrides (e.g. extra headers or shared *http.Client).
 	HTTPOptions HTTPOptions
 }
 
@@ -113,6 +116,12 @@ func New(cfg Config) *Model {
 	if cfg.HTTPOptions.Client != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPOptions.Client))
 	}
+	if cfg.MaxRetries != nil {
+		opts = append(opts, option.WithMaxRetries(*cfg.MaxRetries))
+	}
+	if common.ShouldAllowLoopbackHTTP(cfg.BaseURL, cfg.HTTPOptions.Client) {
+		opts = append(opts, option.WithUnsafeAllowHTTP())
+	}
 	for k, vals := range cfg.HTTPOptions.Headers {
 		for _, v := range vals {
 			opts = append(opts, option.WithHeaderAdd(k, v))
@@ -127,9 +136,11 @@ func New(cfg Config) *Model {
 	}
 
 	return &Model{
-		client:    &client,
-		modelName: cfg.ModelName,
-		origin:    computeOrigin(cfg.BaseURL, apiKey, cfg.ModelName),
+		client:          &client,
+		modelName:       cfg.ModelName,
+		maxOutputTokens: cfg.MaxOutputTokens,
+		promptCacheKey:  cfg.PromptCacheKey,
+		origin:          computeOrigin(cfg.BaseURL, apiKey, cfg.ModelName),
 	}
 }
 
@@ -177,7 +188,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 
 		resp, err := m.client.Responses.New(ctx, params)
 		if err != nil {
-			yield(nil, err)
+			yield(nil, wrapOpenAIError(err))
 			return
 		}
 
@@ -347,7 +358,7 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		if err := stream.Err(); err != nil {
-			yield(nil, err)
+			yield(nil, wrapOpenAIError(err))
 			return
 		}
 
@@ -587,8 +598,15 @@ func (m *Model) buildResponseParams(req *model.LLMRequest) (responses.ResponseNe
 		},
 	}
 
+	if m.promptCacheKey != "" {
+		params.PromptCacheKey = param.NewOpt(m.promptCacheKey)
+	}
+	if m.maxOutputTokens > 0 {
+		params.MaxOutputTokens = param.NewOpt(int64(m.maxOutputTokens))
+	}
+
 	// The system instruction maps to the instructions field.
-	if req.Config != nil && req.Config.SystemInstruction != nil {
+	if req != nil && req.Config != nil && req.Config.SystemInstruction != nil {
 		if text := extractText(req.Config.SystemInstruction); text != "" {
 			params.Instructions = param.NewOpt(text)
 		}
@@ -598,21 +616,23 @@ func (m *Model) buildResponseParams(req *model.LLMRequest) (responses.ResponseNe
 	// outputs are dropped on the way: ADK histories can end mid-tool-call
 	// (cancel, compaction, agent switch), and the API rejects a
 	// function_call whose output never arrived, and the reverse.
-	dangling := danglingCallIDs(req.Contents)
-	var input responses.ResponseInputParam
-	for _, content := range req.Contents {
-		items, err := convertContentToInputItems(content, m.origin, dangling)
-		if err != nil {
-			return responses.ResponseNewParams{}, err
+	if req != nil {
+		dangling := danglingCallIDs(req.Contents)
+		var input responses.ResponseInputParam
+		for _, content := range req.Contents {
+			items, err := convertContentToInputItems(content, m.origin, dangling)
+			if err != nil {
+				return responses.ResponseNewParams{}, err
+			}
+			input = append(input, items...)
 		}
-		input = append(input, items...)
-	}
-	if len(input) > 0 {
-		params.Input.OfInputItemList = input
+		if len(input) > 0 {
+			params.Input.OfInputItemList = input
+		}
 	}
 
 	// Generation config
-	if req.Config != nil {
+	if req != nil && req.Config != nil {
 		if err := applyGenerationConfig(&params, req.Config); err != nil {
 			return responses.ResponseNewParams{}, err
 		}
@@ -635,15 +655,21 @@ func applyGenerationConfig(params *responses.ResponseNewParams, cfg *genai.Gener
 		params.TopP = param.NewOpt(float64(*cfg.TopP))
 	}
 
-	// Reasoning (native support via Responses API)
+	// Reasoning (native support via Responses API): 支持 ThinkingBudget=0 显式关闭推理。
 	if cfg.ThinkingConfig != nil {
-		params.Reasoning = shared.ReasoningParam{
-			Effort: convertThinkingLevel(cfg.ThinkingConfig.ThinkingLevel),
-		}
-		// Summaries are requested only when the caller wants thoughts
-		// surfaced; encrypted reasoning replay works without them.
-		if cfg.ThinkingConfig.IncludeThoughts {
-			params.Reasoning.Summary = shared.ReasoningSummaryAuto
+		if cfg.ThinkingConfig.ThinkingBudget != nil && *cfg.ThinkingConfig.ThinkingBudget == 0 {
+			params.Reasoning = shared.ReasoningParam{
+				Effort: shared.ReasoningEffortNone,
+			}
+		} else {
+			params.Reasoning = shared.ReasoningParam{
+				Effort: convertThinkingLevel(cfg.ThinkingConfig.ThinkingLevel),
+			}
+			// Summaries are requested only when the caller wants thoughts
+			// surfaced; encrypted reasoning replay works without them.
+			if cfg.ThinkingConfig.IncludeThoughts {
+				params.Reasoning.Summary = shared.ReasoningSummaryAuto
+			}
 		}
 	}
 
@@ -777,6 +803,9 @@ func danglingCallIDs(contents []*genai.Content) map[string]bool {
 			continue
 		}
 		for _, part := range content.Parts {
+			if part == nil {
+				continue
+			}
 			switch {
 			case part.FunctionCall != nil:
 				calls[part.FunctionCall.ID] = true
@@ -806,6 +835,9 @@ func danglingCallIDs(contents []*genai.Content) map[string]bool {
 // it was captured from the same origin. Parts whose call ID is in dangling
 // are skipped.
 func convertContentToInputItems(content *genai.Content, origin string, dangling map[string]bool) ([]responses.ResponseInputItemUnionParam, error) {
+	if content == nil {
+		return nil, nil
+	}
 	var items []responses.ResponseInputItemUnionParam
 	var textParts []string
 	var refusalFlags []bool
@@ -825,7 +857,7 @@ func convertContentToInputItems(content *genai.Content, origin string, dangling 
 	// thoughts (e.g. from an interrupted turn) are not replayed.
 	lastFollower := -1
 	for i, part := range content.Parts {
-		if part.Thought {
+		if part == nil || part.Thought {
 			continue
 		}
 		if part.FunctionCall != nil &&
@@ -936,6 +968,9 @@ func convertContentToInputItems(content *genai.Content, origin string, dangling 
 	}
 
 	for i, part := range content.Parts {
+		if part == nil {
+			continue
+		}
 		switch {
 		case part.FunctionResponse != nil:
 			// Skip ADK internal framework parts (HITL confirmation
@@ -1482,16 +1517,21 @@ func extensionForMIME(mediaType string) string {
 	return sub
 }
 
-// normalizeMIMEType strips parameters from a MIME string ("image/png;
-// charset=utf-8" becomes "image/png") so the converters match on the media
-// type alone. Malformed strings come back unchanged and fail the match with
-// the caller's input in the error.
 func normalizeMIMEType(mimeType string) string {
-	mediaType, _, err := mime.ParseMediaType(mimeType)
-	if err != nil {
-		return mimeType
+	return common.NormalizeMIMEType(mimeType)
+}
+
+// wrapOpenAIError 为 openai-go *openai.Error 附加原始响应体（RawJSON），保留 errors.As[*openai.Error] 链。
+func wrapOpenAIError(err error) error {
+	if err == nil {
+		return nil
 	}
-	return mediaType
+	if apiErr, ok := errors.AsType[*openai.Error](err); ok {
+		if raw := apiErr.RawJSON(); raw != "" && !strings.Contains(err.Error(), raw) {
+			return fmt.Errorf("%w %s", err, raw)
+		}
+	}
+	return err
 }
 
 // convertUsageMetadata converts Responses API usage stats to genai format.
@@ -2063,120 +2103,28 @@ func toStringSet(v any) map[string]bool {
 	return set
 }
 
-// deepCopySchema converts any schema representation into a fresh
-// map[string]any via JSON round-trip, avoiding mutation of the caller's data.
 func deepCopySchema(params any) map[string]any {
-	jsonBytes, err := json.Marshal(params)
-	if err != nil {
-		return nil
-	}
-	var m map[string]any
-	if json.Unmarshal(jsonBytes, &m) != nil {
-		return nil
-	}
-	return m
+	return common.DeepCopySchema(params)
 }
 
-// lowercaseTypes recursively lowercases all "type" fields in a JSON schema map.
 func lowercaseTypes(m map[string]any) {
-	for k, v := range m {
-		if k == "type" {
-			if s, ok := v.(string); ok {
-				m[k] = strings.ToLower(s)
-			}
-		} else if vMap, ok := v.(map[string]any); ok {
-			lowercaseTypes(vMap)
-		} else if vList, ok := v.([]any); ok {
-			for _, item := range vList {
-				if itemMap, ok := item.(map[string]any); ok {
-					lowercaseTypes(itemMap)
-				}
-			}
-		}
-	}
+	common.LowercaseSchemaTypes(m)
 }
 
-// convertSchema recursively converts a genai.Schema to JSON schema format.
-// Only Type, Description, Required, Enum, Properties, and Items are carried
-// over; constraints outside this subset (Format, Minimum, Nullable, AnyOf,
-// ...) are dropped. Callers needing full fidelity should pass a raw schema
-// via ResponseJsonSchema instead, which is sent through unmodified.
 func convertSchema(schema *genai.Schema) (map[string]any, error) {
-	if schema == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}, nil
-	}
-
-	result := make(map[string]any)
-
-	if schema.Type != genai.TypeUnspecified {
-		result["type"] = schemaTypeToString(schema.Type)
-	}
-	if schema.Description != "" {
-		result["description"] = schema.Description
-	}
-	if len(schema.Required) > 0 {
-		result["required"] = schema.Required
-	}
-	if len(schema.Enum) > 0 {
-		result["enum"] = schema.Enum
-	}
-
-	if len(schema.Properties) > 0 {
-		props := make(map[string]any)
-		for name, propSchema := range schema.Properties {
-			converted, err := convertSchema(propSchema)
-			if err != nil {
-				return nil, err
-			}
-			props[name] = converted
-		}
-		result["properties"] = props
-	}
-
-	if schema.Items != nil {
-		items, err := convertSchema(schema.Items)
-		if err != nil {
-			return nil, err
-		}
-		result["items"] = items
-	}
-
-	return result, nil
+	return common.ConvertGenAISchema(schema)
 }
 
-// schemaTypeToString converts genai.Type to JSON schema type string.
 func schemaTypeToString(t genai.Type) string {
-	types := map[genai.Type]string{
-		genai.TypeString:  "string",
-		genai.TypeNumber:  "number",
-		genai.TypeInteger: "integer",
-		genai.TypeBoolean: "boolean",
-		genai.TypeArray:   "array",
-		genai.TypeObject:  "object",
-	}
-	if s, ok := types[t]; ok {
-		return s
-	}
-	return "string"
+	return common.SchemaTypeToString(t)
 }
 
-// extractText extracts all text parts from a Content and joins them.
 func extractText(content *genai.Content) string {
-	if content == nil {
-		return ""
-	}
-	var texts []string
-	for _, part := range content.Parts {
-		if part.Text != "" {
-			texts = append(texts, part.Text)
-		}
-	}
-	return joinTexts(texts)
+	return common.ExtractText(content)
 }
 
-// joinTexts joins multiple text strings with newlines.
 func joinTexts(texts []string) string {
-	return strings.Join(texts, "\n")
+	return common.JoinTexts(texts)
 }
 
 // joinSortedKeys renders a set of item types as a stable comma-separated
@@ -2217,21 +2165,6 @@ func functionCallArgs(item responses.ResponseOutputItemUnion) (map[string]any, e
 	return args, nil
 }
 
-// parseJSONArgs parses a function-call arguments string into a map. Malformed
-// JSON is an error, not an empty map: a tool with side effects must not run
-// with silently emptied arguments. A literal "null" is well-formed JSON some
-// gateways emit for parameterless calls; like the empty string it means no
-// arguments.
 func parseJSONArgs(argsJSON string) (map[string]any, error) {
-	if argsJSON == "" {
-		return make(map[string]any), nil
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return nil, fmt.Errorf("malformed function call arguments %q: %w", argsJSON, err)
-	}
-	if args == nil {
-		return make(map[string]any), nil
-	}
-	return args, nil
+	return common.ParseToolArgs(argsJSON)
 }

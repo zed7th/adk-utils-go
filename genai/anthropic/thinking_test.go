@@ -6,7 +6,7 @@ package anthropic
 import (
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -286,25 +286,26 @@ func TestThinkingBlockRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("convertContentToMessage: %v", err)
 	}
-	if len(msg.Content) != 3 {
-		t.Fatalf("expected 3 blocks back, got %d", len(msg.Content))
+	blocks := messageBlocks(*msg)
+	if len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks back, got %d", len(blocks))
 	}
-	if msg.Content[0].OfThinking == nil {
+	if blocks[0].OfThinking == nil {
 		t.Errorf("block 0 should be a thinking block")
 	} else {
-		if msg.Content[0].OfThinking.Thinking != "let me think" {
-			t.Errorf("thinking text = %q", msg.Content[0].OfThinking.Thinking)
+		if blocks[0].OfThinking.Thinking != "let me think" {
+			t.Errorf("thinking text = %q", blocks[0].OfThinking.Thinking)
 		}
-		if msg.Content[0].OfThinking.Signature != "sig-abc" {
-			t.Errorf("thinking signature = %q", msg.Content[0].OfThinking.Signature)
+		if blocks[0].OfThinking.Signature != "sig-abc" {
+			t.Errorf("thinking signature = %q", blocks[0].OfThinking.Signature)
 		}
 	}
-	if msg.Content[1].OfRedactedThinking == nil {
+	if blocks[1].OfRedactedThinking == nil {
 		t.Errorf("block 1 should be a redacted_thinking block")
-	} else if msg.Content[1].OfRedactedThinking.Data != "encrypted-blob" {
-		t.Errorf("redacted data = %q", msg.Content[1].OfRedactedThinking.Data)
+	} else if blocks[1].OfRedactedThinking.Data != "encrypted-blob" {
+		t.Errorf("redacted data = %q", blocks[1].OfRedactedThinking.Data)
 	}
-	if msg.Content[2].OfText == nil {
+	if blocks[2].OfText == nil {
 		t.Errorf("block 2 should be a text block")
 	}
 }
@@ -333,10 +334,11 @@ func TestConvertContentToMessage_DropsThoughtPartsInUserRole(t *testing.T) {
 	if msg == nil {
 		t.Fatal("message with text parts was dropped entirely")
 	}
-	if len(msg.Content) != 2 {
-		t.Fatalf("expected 2 text blocks, got %d", len(msg.Content))
+	blocks := messageBlocks(*msg)
+	if len(blocks) != 2 {
+		t.Fatalf("expected 2 text blocks, got %d", len(blocks))
 	}
-	for i, b := range msg.Content {
+	for i, b := range blocks {
 		if b.OfThinking != nil || b.OfRedactedThinking != nil {
 			t.Errorf("block %d: thinking block leaked into a user message", i)
 		}

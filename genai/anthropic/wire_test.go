@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/adk/v2/model"
@@ -380,5 +383,164 @@ func TestWireBody_NoReasoning(t *testing.T) {
 	}
 	if v, present := body["output_config"]; present {
 		t.Errorf("no reasoning must not send output_config, got %v", v)
+	}
+}
+
+// TestWireBody_StructuredOutputWithEffort 验证 SDK v2 原生 OutputConfig.Format 结构化输出与 Effort 共存。
+func TestWireBody_StructuredOutputWithEffort(t *testing.T) {
+	body := captureRequestBody(t,
+		Config{ThinkingMode: ThinkingModeAdaptive, ThinkingEffort: "medium"},
+		&model.LLMRequest{
+			Config: &genai.GenerateContentConfig{
+				ResponseSchema: &genai.Schema{
+					Type: genai.TypeObject,
+					Properties: map[string]*genai.Schema{
+						"answer": {Type: genai.TypeString},
+					},
+					Required: []string{"answer"},
+				},
+			},
+			Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+		},
+	)
+	oc, ok := body["output_config"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected output_config, got %v", body["output_config"])
+	}
+	if oc["effort"] != "medium" {
+		t.Errorf("output_config.effort = %v, want medium", oc["effort"])
+	}
+	format, ok := oc["format"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected output_config.format, got %v", oc["format"])
+	}
+	if format["type"] != "json_schema" {
+		t.Errorf("format.type = %v, want json_schema", format["type"])
+	}
+	schema, ok := format["schema"].(map[string]any)
+	if !ok || schema["type"] != "object" {
+		t.Errorf("format.schema = %v, want object schema", format["schema"])
+	}
+}
+
+// TestWireBody_BetweenToolsThinking 验证 SDK v2 新增的 between_tools 思考模式。
+func TestWireBody_BetweenToolsThinking(t *testing.T) {
+	body := captureBody(t, Config{
+		ThinkingMode:   ThinkingModeBetweenTools,
+		ThinkingEffort: "low",
+	})
+	thinking, ok := body["thinking"].(map[string]any)
+	if !ok || thinking["type"] != "between_tools" {
+		t.Fatalf("thinking = %v, want type=between_tools", body["thinking"])
+	}
+	oc, ok := body["output_config"].(map[string]any)
+	if !ok || oc["effort"] != "low" {
+		t.Fatalf("output_config = %v, want effort=low", body["output_config"])
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed *atomic.Bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type sseMockTransport struct {
+	payload string
+	closed  *atomic.Bool
+}
+
+func (tr *sseMockTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       &trackingReadCloser{Reader: strings.NewReader(tr.payload), closed: tr.closed},
+	}, nil
+}
+
+// TestStream_ClosesBodyOnEarlyBreak 验证调用方提前退出流式迭代时响应体会被可靠关闭。
+func TestStream_ClosesBodyOnEarlyBreak(t *testing.T) {
+	var closed atomic.Bool
+	payload := strings.Join([]string{
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}",
+	}, "\n\n") + "\n\n"
+
+	m := New(Config{
+		BaseURL:     "https://mock.invalid",
+		APIKey:      "test-key",
+		ModelName:   "claude-test",
+		HTTPOptions: HTTPOptions{Client: &http.Client{Transport: &sseMockTransport{payload: payload, closed: &closed}}},
+	})
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}}}
+
+	for resp, err := range m.GenerateContent(context.Background(), req, true) {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.Partial {
+			break
+		}
+	}
+	if !closed.Load() {
+		t.Fatal("stream response body was not closed after early break")
+	}
+}
+
+// TestStream_EmptySSEYieldsErrNoContent 验证网关返回 200 空 SSE 流时显式报错，不静默产出空终态响应。
+func TestStream_EmptySSEYieldsErrNoContent(t *testing.T) {
+	var closed atomic.Bool
+	m := New(Config{
+		BaseURL:     "https://mock.invalid",
+		APIKey:      "test-key",
+		ModelName:   "claude-test",
+		HTTPOptions: HTTPOptions{Client: &http.Client{Transport: &sseMockTransport{payload: "", closed: &closed}}},
+	})
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}}}
+
+	var gotErr error
+	for _, err := range m.GenerateContent(context.Background(), req, true) {
+		gotErr = err
+	}
+	if !errors.Is(gotErr, ErrNoContentInResponse) {
+		t.Fatalf("err = %v, want ErrNoContentInResponse", gotErr)
+	}
+	if !closed.Load() {
+		t.Fatal("empty SSE response body was not closed")
+	}
+}
+
+// TestMaxRetriesZeroDisablesRetries 验证 MaxRetries=0 会禁用 SDK 自动重试。
+func TestMaxRetriesZeroDisablesRetries(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"boom"}}`)
+	}))
+	defer srv.Close()
+
+	zero := 0
+	m := New(Config{
+		BaseURL:    srv.URL,
+		APIKey:     "test-key",
+		ModelName:  "claude-test",
+		MaxRetries: &zero,
+	})
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}}}
+	for _, err := range m.GenerateContent(context.Background(), req, false) {
+		if err == nil {
+			t.Fatal("expected 500 error")
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits = %d, want 1 (no retries)", got)
 	}
 }
