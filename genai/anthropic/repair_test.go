@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 )
 
 // repairMessageHistory enforces Anthropic's invariant that every tool_use must
@@ -181,6 +183,190 @@ func TestRepairMessageHistory_OrphanToolResultAndMerge(t *testing.T) {
 		}
 		if blocks[0].OfText.Text != "first" || blocks[1].OfText.Text != "second" {
 			t.Fatalf("merged texts = [%q, %q], want [first, second]", blocks[0].OfText.Text, blocks[1].OfText.Text)
+		}
+	})
+}
+
+// TestMergeAdjacentSameRole_AssistantThinking 验证相邻 assistant 消息合并时的思考块处理：
+// 后段自带思考块时剥离前段 thinking / redacted_thinking 并将最新思考块置顶，
+// 后段无思考块（如仅含 tool_use）时保留前段最新思考块以避免工具调用回合缺少思考块触发 400。
+func TestMergeAdjacentSameRole_AssistantThinking(t *testing.T) {
+	thinkingBlock := func(text, sig string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{
+			OfThinking: &anthropic.ThinkingBlockParam{Thinking: text, Signature: sig},
+		}
+	}
+	redactedBlock := func(data string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{
+			OfRedactedThinking: &anthropic.RedactedThinkingBlockParam{Data: data},
+		}
+	}
+	textBlock := func(s string) anthropic.ContentBlockParamUnion { return anthropic.NewTextBlock(s) }
+	toolUseBlock := func(id string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{OfToolUse: &anthropic.ToolUseBlockParam{ID: id, Name: "calc"}}
+	}
+	toolResultBlock := func(id string) anthropic.ContentBlockParamUnion {
+		return anthropic.ContentBlockParamUnion{OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: id}}
+	}
+
+	t.Run("strips earlier redacted thinking when later assistant has redacted thinking", func(t *testing.T) {
+		got := mergeAdjacentSameRole([]anthropic.MessageParam{
+			anthropic.NewAssistantMessage(redactedBlock("sig_first")),
+			anthropic.NewAssistantMessage(redactedBlock("sig_second")),
+		})
+		if len(got) != 1 {
+			t.Fatalf("len = %d, want 1", len(got))
+		}
+		blocks := messageBlocks(got[0])
+		if len(blocks) != 1 || blocks[0].OfRedactedThinking == nil || blocks[0].OfRedactedThinking.Data != "sig_second" {
+			t.Fatalf("blocks = %#v, want single redacted_thinking sig_second", blocks)
+		}
+	})
+
+	t.Run("strips earlier thinking and orders latest thinking before earlier text and tool_use", func(t *testing.T) {
+		firstBlocks := []anthropic.ContentBlockParamUnion{
+			thinkingBlock("first thought", "sig_first"),
+			textBlock("calling calc"),
+		}
+		got := mergeAdjacentSameRole([]anthropic.MessageParam{
+			anthropic.NewAssistantMessage(firstBlocks...),
+			anthropic.NewAssistantMessage(
+				thinkingBlock("second thought", "sig_second"),
+				toolUseBlock("toolu_calc"),
+			),
+		})
+		if len(got) != 1 {
+			t.Fatalf("len = %d, want 1", len(got))
+		}
+		blocks := messageBlocks(got[0])
+		if len(blocks) != 3 {
+			t.Fatalf("blocks len = %d, want 3 [thinking, text, tool_use]", len(blocks))
+		}
+		if blocks[0].OfThinking == nil || blocks[0].OfThinking.Signature != "sig_second" || blocks[0].OfThinking.Thinking != "second thought" {
+			t.Errorf("block[0] = %#v, want sig_second thinking", blocks[0])
+		}
+		if blocks[1].OfText == nil || blocks[1].OfText.Text != "calling calc" {
+			t.Errorf("block[1] = %#v, want text calling calc", blocks[1])
+		}
+		if blocks[2].OfToolUse == nil || blocks[2].OfToolUse.ID != "toolu_calc" {
+			t.Errorf("block[2] = %#v, want tool_use toolu_calc", blocks[2])
+		}
+		// 确认未原地修改调用方传入切片。
+		if len(firstBlocks) != 2 || firstBlocks[0].OfThinking == nil || firstBlocks[0].OfThinking.Signature != "sig_first" {
+			t.Errorf("caller input slice was mutated: %#v", firstBlocks)
+		}
+	})
+
+	t.Run("keeps latest thinking when trailing assistant fragment only has tool_use", func(t *testing.T) {
+		got := mergeAdjacentSameRole([]anthropic.MessageParam{
+			anthropic.NewAssistantMessage(thinkingBlock("first", "sig_first"), textBlock("first")),
+			anthropic.NewAssistantMessage(thinkingBlock("second", "sig_second"), textBlock("second")),
+			anthropic.NewAssistantMessage(toolUseBlock("toolu_calc")),
+		})
+		if len(got) != 1 {
+			t.Fatalf("len = %d, want 1", len(got))
+		}
+		blocks := messageBlocks(got[0])
+		if len(blocks) != 4 {
+			t.Fatalf("blocks len = %d, want 4 [thinking, text, text, tool_use]", len(blocks))
+		}
+		if blocks[0].OfThinking == nil || blocks[0].OfThinking.Signature != "sig_second" {
+			t.Errorf("block[0] = %#v, want sig_second thinking", blocks[0])
+		}
+		if blocks[1].OfText == nil || blocks[1].OfText.Text != "first" {
+			t.Errorf("block[1] = %#v, want text first", blocks[1])
+		}
+		if blocks[2].OfText == nil || blocks[2].OfText.Text != "second" {
+			t.Errorf("block[2] = %#v, want text second", blocks[2])
+		}
+		if blocks[3].OfToolUse == nil || blocks[3].OfToolUse.ID != "toolu_calc" {
+			t.Errorf("block[3] = %#v, want tool_use toolu_calc", blocks[3])
+		}
+	})
+
+	t.Run("orders thinking first on single assistant message", func(t *testing.T) {
+		got := mergeAdjacentSameRole([]anthropic.MessageParam{
+			anthropic.NewAssistantMessage(textBlock("answer"), thinkingBlock("reason", "sig_1")),
+		})
+		blocks := messageBlocks(got[0])
+		if len(blocks) != 2 || blocks[0].OfThinking == nil || blocks[1].OfText == nil {
+			t.Fatalf("blocks = %#v, want [thinking, text]", blocks)
+		}
+	})
+
+	t.Run("repairMessageHistory strips earlier thinking after orphan user message is removed", func(t *testing.T) {
+		got := repairMessageHistory([]anthropic.MessageParam{
+			anthropic.NewUserMessage(textBlock("hi")),
+			anthropic.NewAssistantMessage(thinkingBlock("old", "sig_old"), textBlock("part1")),
+			anthropic.NewUserMessage(toolResultBlock("orphan_res")),
+			anthropic.NewAssistantMessage(redactedBlock("enc_new"), textBlock("part2")),
+			anthropic.NewUserMessage(textBlock("next")),
+		})
+		if len(got) != 3 {
+			t.Fatalf("len = %d, want 3", len(got))
+		}
+		blocks := messageBlocks(got[1])
+		if len(blocks) != 3 {
+			t.Fatalf("merged assistant blocks = %d, want 3 [redacted_thinking, text, text]", len(blocks))
+		}
+		if blocks[0].OfRedactedThinking == nil || blocks[0].OfRedactedThinking.Data != "enc_new" {
+			t.Errorf("block[0] = %#v, want enc_new redacted_thinking", blocks[0])
+		}
+		if blocks[1].OfText == nil || blocks[1].OfText.Text != "part1" {
+			t.Errorf("block[1] = %#v, want part1", blocks[1])
+		}
+		if blocks[2].OfText == nil || blocks[2].OfText.Text != "part2" {
+			t.Errorf("block[2] = %#v, want part2", blocks[2])
+		}
+	})
+
+	t.Run("wire body keeps only latest thinking across merged model turns", func(t *testing.T) {
+		body := captureRequestBody(t, Config{}, &model.LLMRequest{
+			Config: &genai.GenerateContentConfig{},
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Compute 6*7", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "earlier thought", ThoughtSignature: []byte("sig_earlier")},
+						genai.NewPartFromText("Calling calc."),
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "later thought", ThoughtSignature: []byte("sig_later")},
+						{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+					},
+				},
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+					},
+				},
+			},
+		})
+
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("messages len = %d, want 3", len(msgs))
+		}
+		asstBlocks, _ := msgs[1].(map[string]any)["content"].([]any)
+		if len(asstBlocks) != 3 {
+			t.Fatalf("assistant blocks = %d (%+v), want 3", len(asstBlocks), asstBlocks)
+		}
+		b0, _ := asstBlocks[0].(map[string]any)
+		b1, _ := asstBlocks[1].(map[string]any)
+		b2, _ := asstBlocks[2].(map[string]any)
+		if b0["type"] != "thinking" || b0["thinking"] != "later thought" || b0["signature"] != "sig_later" {
+			t.Errorf("block[0] = %+v, want later thought", b0)
+		}
+		if b1["type"] != "text" || b1["text"] != "Calling calc." {
+			t.Errorf("block[1] = %+v, want Calling calc.", b1)
+		}
+		if b2["type"] != "tool_use" || b2["id"] != "toolu_calc" {
+			t.Errorf("block[2] = %+v, want tool_use toolu_calc", b2)
 		}
 	})
 }

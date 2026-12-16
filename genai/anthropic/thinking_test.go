@@ -4,6 +4,7 @@
 package anthropic
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -359,4 +360,151 @@ func TestConvertContentToMessage_DropsThoughtPartsInUserRole(t *testing.T) {
 	if msg != nil {
 		t.Fatalf("thought-only user content should produce no message, got %+v", msg)
 	}
+}
+
+func roundTripPartJSON(t *testing.T, p *genai.Part) *genai.Part {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal part: %v", err)
+	}
+	var out genai.Part
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal part: %v", err)
+	}
+	return &out
+}
+
+// TestEmptyThinkingBlockRoundTrip 验证空文本带签名的 thinking 块在经 JSON 持久化往返后
+// 仍按 type="thinking" 回放，而真正的 redacted_thinking 与无 PartMetadata 的历史数据继续按
+// type="redacted_thinking" 回放，同时覆盖非流式与 SSE 流式两条路径。
+func TestEmptyThinkingBlockRoundTrip(t *testing.T) {
+	t.Run("non-streaming with redacted and legacy parts", func(t *testing.T) {
+		m := &Model{modelName: "claude-sonnet-4-5"}
+		resp := &anthropic.Message{
+			Content: []anthropic.ContentBlockUnion{
+				mustBlock(t, `{"type":"thinking","thinking":"","signature":"sig_empty_thinking"}`),
+				mustBlock(t, `{"type":"redacted_thinking","data":"enc_redacted"}`),
+				mustBlock(t, `{"type":"text","text":"done"}`),
+			},
+		}
+
+		llmResp, err := m.convertResponse(resp)
+		if err != nil {
+			t.Fatalf("convertResponse: %v", err)
+		}
+		if len(llmResp.Content.Parts) != 3 {
+			t.Fatalf("parts len = %d, want 3", len(llmResp.Content.Parts))
+		}
+		emptyThinking := llmResp.Content.Parts[0]
+		if !emptyThinking.Thought || emptyThinking.Text != "" || string(emptyThinking.ThoughtSignature) != "sig_empty_thinking" {
+			t.Fatalf("part[0] = %+v, want empty-text thinking with signature", emptyThinking)
+		}
+		if emptyThinking.PartMetadata[contentBlockTypeMetadataKey] != "thinking" {
+			t.Errorf("part[0].PartMetadata = %#v, want %q=thinking", emptyThinking.PartMetadata, contentBlockTypeMetadataKey)
+		}
+		redacted := llmResp.Content.Parts[1]
+		if redacted.PartMetadata != nil {
+			t.Errorf("redacted part should not set PartMetadata, got %#v", redacted.PartMetadata)
+		}
+
+		legacyPart := &genai.Part{Thought: true, ThoughtSignature: []byte("legacy_blob")}
+		reloaded := &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				roundTripPartJSON(t, emptyThinking),
+				roundTripPartJSON(t, redacted),
+				legacyPart,
+				roundTripPartJSON(t, llmResp.Content.Parts[2]),
+			},
+		}
+
+		body := captureRequestBody(t, Config{}, &model.LLMRequest{
+			Config: &genai.GenerateContentConfig{},
+			Contents: []*genai.Content{
+				genai.NewContentFromText("go", genai.RoleUser),
+				reloaded,
+				genai.NewContentFromText("next", genai.RoleUser),
+			},
+		})
+
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("messages len = %d, want 3", len(msgs))
+		}
+		asstBlocks, _ := msgs[1].(map[string]any)["content"].([]any)
+		if len(asstBlocks) != 4 {
+			t.Fatalf("assistant blocks = %d (%+v), want 4", len(asstBlocks), asstBlocks)
+		}
+
+		b0, _ := asstBlocks[0].(map[string]any)
+		if b0["type"] != "thinking" || b0["thinking"] != "" || b0["signature"] != "sig_empty_thinking" {
+			t.Errorf("block[0] = %+v, want empty thinking block with signature", b0)
+		}
+		b1, _ := asstBlocks[1].(map[string]any)
+		if b1["type"] != "redacted_thinking" || b1["data"] != "enc_redacted" {
+			t.Errorf("block[1] = %+v, want redacted_thinking block", b1)
+		}
+		b2, _ := asstBlocks[2].(map[string]any)
+		if b2["type"] != "redacted_thinking" || b2["data"] != "legacy_blob" {
+			t.Errorf("block[2] = %+v, want legacy redacted_thinking block", b2)
+		}
+		b3, _ := asstBlocks[3].(map[string]any)
+		if b3["type"] != "text" || b3["text"] != "done" {
+			t.Errorf("block[3] = %+v, want text block", b3)
+		}
+
+		if legacyPart.PartMetadata != nil {
+			t.Errorf("legacyPart.PartMetadata was mutated: %#v", legacyPart.PartMetadata)
+		}
+	})
+
+	t.Run("streaming signature_delta on empty thinking replays as thinking", func(t *testing.T) {
+		final := streamFinalResponse(t, []string{
+			sse("message_start", `{"type":"message_start","message":{"id":"msg_s1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":0}}}`),
+			sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`),
+			sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stream_empty"}}`),
+			sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+			sse("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"search","input":{}}}`),
+			sse("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"go\"}"}}`),
+			sse("content_block_stop", `{"type":"content_block_stop","index":1}`),
+			sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}`),
+			sse("message_stop", `{"type":"message_stop"}`),
+		})
+
+		if len(final.Content.Parts) != 2 {
+			t.Fatalf("streamed parts = %d, want 2", len(final.Content.Parts))
+		}
+		replayed := &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				roundTripPartJSON(t, final.Content.Parts[0]),
+				roundTripPartJSON(t, final.Content.Parts[1]),
+			},
+		}
+		body := captureRequestBody(t, Config{}, &model.LLMRequest{
+			Config: &genai.GenerateContentConfig{},
+			Contents: []*genai.Content{
+				genai.NewContentFromText("go", genai.RoleUser),
+				replayed,
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: "toolu_01", Name: "search", Response: map[string]any{"ok": true}}},
+				}},
+			},
+		})
+
+		msgs, _ := body["messages"].([]any)
+		asstBlocks, _ := msgs[1].(map[string]any)["content"].([]any)
+		if len(asstBlocks) != 2 {
+			t.Fatalf("assistant blocks = %d (%+v), want 2", len(asstBlocks), asstBlocks)
+		}
+		b0, _ := asstBlocks[0].(map[string]any)
+		if b0["type"] != "thinking" || b0["thinking"] != "" || b0["signature"] != "sig_stream_empty" {
+			t.Errorf("block[0] = %+v, want thinking block with empty text and sig_stream_empty", b0)
+		}
+		b1, _ := asstBlocks[1].(map[string]any)
+		if b1["type"] != "tool_use" || b1["id"] != "toolu_01" {
+			t.Errorf("block[1] = %+v, want tool_use block", b1)
+		}
+	})
 }

@@ -60,6 +60,15 @@ const (
 
 	// minThinkingBudgetTokens classic enabled 模式下 Anthropic 协议要求的思考预算下限。
 	minThinkingBudgetTokens int64 = 1024
+
+	// CacheCreationInputTokensMetadataKey 是写入 model.LLMResponse.CustomMetadata 的键名，
+	// 当响应包含大于 0 的 cache_creation_input_tokens 时记录 int64 写入 token 数，
+	// 与 ADK v2.10.0 Telemetry 约定的键名保持一致。
+	CacheCreationInputTokensMetadataKey = "anthropic_cache_creation_input_tokens"
+
+	// contentBlockTypeMetadataKey 在 genai.Part.PartMetadata 中记录 thought Part 的原始 Anthropic 块类型，
+	// 用于区分空文本带签名的 thinking 块与真正的 redacted_thinking 块。
+	contentBlockTypeMetadataKey = "anthropic_content_block_type"
 )
 
 // HTTPOptions 复用 genai/common 的统一 HTTP 传输层配置（类型别名保持调用方源码兼容）。
@@ -561,23 +570,10 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 		if part == nil {
 			continue
 		}
-		// Reasoning parts must be reconstructed as their dedicated block
-		// types and placed before tool_use, which is the order Anthropic
-		// expects when a turn carries both. A thought Part with non-empty
-		// Text is a normal thinking block (echo Text + signature); a
-		// thought Part with empty Text carries a redacted_thinking blob in
-		// ThoughtSignature. See convertResponse for the inverse mapping.
-		//
-		// Anthropic only accepts thinking/redacted_thinking blocks inside
-		// assistant messages and rejects the whole request with a 400
-		// otherwise. Thought parts can legitimately appear under a user
-		// role: the ADK contents processor rewrites events authored by a
-		// DIFFERENT agent as user-role "For context:" content
-		// (ConvertForeignEvent) and passes non-text parts - including
-		// signature-only thought parts - through verbatim. Those foreign
-		// reasoning blocks are useless as context (their signatures belong
-		// to another conversation anyway), so drop them instead of letting
-		// the API bounce the request.
+		// 思考块仅允许出现在 assistant 消息中且必须位于 text / tool_use 之前。
+		// 非空文本的 thought Part 重建为 thinking 块；空文本但带签名时，若 PartMetadata
+		// 显式记录来源为 thinking 则重建为 thinking 块，否则按 redacted_thinking 回放以兼容历史数据。
+		// 非 assistant 角色下的外源思考块会被丢弃，避免触发 Anthropic 400。
 		if part.Thought {
 			if role != roleAssistant {
 				continue
@@ -590,11 +586,22 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 					},
 				})
 			} else if len(part.ThoughtSignature) > 0 {
-				blocks = append(blocks, anthropic.ContentBlockParamUnion{
-					OfRedactedThinking: &anthropic.RedactedThinkingBlockParam{
-						Data: string(part.ThoughtSignature),
-					},
-				})
+				// 仅当 PartMetadata 显式标记来源为 thinking 时按 thinking 块回放；
+				// 无标记的历史数据与真正的 redacted_thinking 仍按 redacted_thinking 回放。
+				if blockType, _ := part.PartMetadata[contentBlockTypeMetadataKey].(string); blockType == "thinking" {
+					blocks = append(blocks, anthropic.ContentBlockParamUnion{
+						OfThinking: &anthropic.ThinkingBlockParam{
+							Thinking:  "",
+							Signature: string(part.ThoughtSignature),
+						},
+					})
+				} else {
+					blocks = append(blocks, anthropic.ContentBlockParamUnion{
+						OfRedactedThinking: &anthropic.RedactedThinkingBlockParam{
+							Data: string(part.ThoughtSignature),
+						},
+					})
+				}
 			}
 			continue
 		}
@@ -643,11 +650,11 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 			if common.IsADKInternalCall(part.FunctionResponse.Name) {
 				continue
 			}
-			responseJSON, err := common.MarshalToolPayload(part.FunctionResponse.Response)
+			block, err := convertFunctionResponseToBlock(part.FunctionResponse)
 			if err != nil {
-				return nil, fmt.Errorf("failed to marshal function response: %w", err)
+				return nil, err
 			}
-			blocks = append(blocks, anthropic.NewToolResultBlock(sanitizeToolID(part.FunctionResponse.ID), string(responseJSON), false))
+			blocks = append(blocks, block)
 		}
 	}
 
@@ -675,21 +682,24 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 		case anthropic.TextBlock:
 			content.Parts = append(content.Parts, &genai.Part{Text: variant.Text})
 		case anthropic.ThinkingBlock:
-			// Preserve the reasoning block AND its signature. Anthropic
-			// requires the thinking block (with signature) to be echoed back
-			// in the next request when the turn also contains tool_use, or
-			// the follow-up call is rejected. We carry it as a thought Part:
-			// Thought=true, Text=the reasoning, ThoughtSignature=signature.
-			content.Parts = append(content.Parts, &genai.Part{
-				Text:             variant.Thinking,
-				Thought:          true,
-				ThoughtSignature: []byte(variant.Signature),
-			})
+			// 保留 thinking 内容与签名以便下一轮工具调用回放。
+			// 当 thinking 文本为空但携带签名时，在 PartMetadata 中记录块类型，
+			// 避免与 redacted_thinking 混淆而在回放时触发 API 400。
+			part := &genai.Part{
+				Text:    variant.Thinking,
+				Thought: true,
+			}
+			if variant.Signature != "" {
+				part.ThoughtSignature = []byte(variant.Signature)
+			}
+			if variant.Thinking == "" && variant.Signature != "" {
+				part.PartMetadata = map[string]any{
+					contentBlockTypeMetadataKey: "thinking",
+				}
+			}
+			content.Parts = append(content.Parts, part)
 		case anthropic.RedactedThinkingBlock:
-			// Encrypted reasoning we cannot read but MUST echo back intact.
-			// Convention: a thought Part with empty Text and the opaque blob
-			// in ThoughtSignature marks a redacted_thinking block (vs. a
-			// normal thinking block, which always has non-empty Text).
+			// 加密的思考块无法读取，但必须原样回放给 API；无 PartMetadata 标记时默认按 redacted_thinking 回放。
 			content.Parts = append(content.Parts, &genai.Part{
 				Thought:          true,
 				ThoughtSignature: []byte(variant.Data),
@@ -728,12 +738,20 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 		}
 	}
 
+	var customMetadata map[string]any
+	if resp.Usage.CacheCreationInputTokens > 0 {
+		customMetadata = map[string]any{
+			CacheCreationInputTokensMetadataKey: int64(resp.Usage.CacheCreationInputTokens),
+		}
+	}
+
 	return &model.LLMResponse{
-		Content:       content,
-		UsageMetadata: usageMetadata,
-		FinishReason:  convertStopReason(resp.StopReason),
-		ModelVersion:  string(resp.Model),
-		TurnComplete:  true,
+		Content:        content,
+		UsageMetadata:  usageMetadata,
+		CustomMetadata: customMetadata,
+		FinishReason:   convertStopReason(resp.StopReason),
+		ModelVersion:   string(resp.Model),
+		TurnComplete:   true,
 	}, nil
 }
 
@@ -937,7 +955,76 @@ func sanitizeToolID(id string) string {
 	return "toolu_" + hex.EncodeToString(hash[:16])
 }
 
+// isToolErrorResponse 判断工具响应是否表示明确的调用失败：
+// 仅当 response 仅含单个 "error" 键且值为非空字符串，或 "isError" / "is_error" 为布尔 true 时返回 true。
+func isToolErrorResponse(resp map[string]any) bool {
+	if msg, ok := resp["error"].(string); ok && msg != "" && len(resp) == 1 {
+		return true
+	}
+	for _, key := range []string{"isError", "is_error"} {
+		if failed, _ := resp[key].(bool); failed {
+			return true
+		}
+	}
+	return false
+}
+
+// convertFunctionResponseToBlock 将 genai.FunctionResponse 转换为 Anthropic tool_result 块。
+// 仅产出纯文本内容并在明确失败形态下标记 is_error=true，同时确保错误内容为非空纯文本以避免触发 Messages API 400。
+func convertFunctionResponseToBlock(fr *genai.FunctionResponse) (anthropic.ContentBlockParamUnion, error) {
+	responseJSON, err := common.MarshalToolPayload(fr.Response)
+	if err != nil {
+		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("failed to marshal function response: %w", err)
+	}
+	textContent := string(responseJSON)
+	isError := isToolErrorResponse(fr.Response)
+	if isError && strings.TrimSpace(textContent) == "" {
+		if encoded, marshalErr := json.Marshal(fr.Response); marshalErr == nil && strings.TrimSpace(string(encoded)) != "" {
+			textContent = string(encoded)
+		} else {
+			textContent = "{}"
+		}
+	}
+	return anthropic.NewToolResultBlock(sanitizeToolID(fr.ID), textContent, isError), nil
+}
+
+func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {
+	return b.OfThinking != nil || b.OfRedactedThinking != nil
+}
+
+func hasThinkingBlock(blocks []anthropic.ContentBlockParamUnion) bool {
+	for _, b := range blocks {
+		if isThinkingBlock(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// orderAssistantBlocks 将 assistant 消息中的 thinking 与 redacted_thinking 块排在最前，
+// 其余块保持原相对顺序，满足 Anthropic 协议对思考块位置的约束。
+func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
+	var thinkingBlocks []anthropic.ContentBlockParamUnion
+	var otherBlocks []anthropic.ContentBlockParamUnion
+	for _, b := range blocks {
+		if isThinkingBlock(b) {
+			thinkingBlocks = append(thinkingBlocks, b)
+		} else {
+			otherBlocks = append(otherBlocks, b)
+		}
+	}
+	if len(thinkingBlocks) == 0 || len(otherBlocks) == 0 {
+		return blocks
+	}
+	out := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	out = append(out, thinkingBlocks...)
+	out = append(out, otherBlocks...)
+	return out
+}
+
 // mergeAdjacentSameRole 合并相邻的同角色消息，满足 Anthropic 严格 user/assistant 交替约束。
+// 当相邻 assistant 片段合并且后段自带思考块时，剥离前段中的 thinking / redacted_thinking 块，
+// 并将思考块排至消息开头，仅保留最新一段的思考内容。
 func mergeAdjacentSameRole(messages []anthropic.MessageParam) []anthropic.MessageParam {
 	if len(messages) == 0 {
 		return messages
@@ -952,9 +1039,24 @@ func mergeAdjacentSameRole(messages []anthropic.MessageParam) []anthropic.Messag
 		if n := len(merged); n > 0 && messageRole(merged[n-1]) == role {
 			prev := messageBlocks(merged[n-1])
 			combined := make([]anthropic.ContentBlockParamUnion, 0, len(prev)+len(blocks))
-			combined = append(combined, prev...)
+			if role == roleAssistant && hasThinkingBlock(blocks) {
+				for _, b := range prev {
+					if !isThinkingBlock(b) {
+						combined = append(combined, b)
+					}
+				}
+			} else {
+				combined = append(combined, prev...)
+			}
 			combined = append(combined, blocks...)
+			if role == roleAssistant {
+				combined = orderAssistantBlocks(combined)
+			}
 			merged[n-1] = newRoleMessage(role, combined)
+			continue
+		}
+		if role == roleAssistant {
+			merged = append(merged, newRoleMessage(role, orderAssistantBlocks(blocks)))
 			continue
 		}
 		merged = append(merged, msg)

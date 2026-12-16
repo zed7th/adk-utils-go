@@ -327,12 +327,21 @@ Applied to both tool_use and tool_result IDs so they still match afterwards.
 ### A3 - Thinking blocks: echo back in assistant turns, drop from non-assistant
 
 - On the way *in* (`convertResponse`): a `ThinkingBlock` becomes a thought
-  `Part` (`Thought=true`, `Text`=reasoning, `ThoughtSignature`=signature); a
-  `RedactedThinkingBlock` becomes a thought Part with empty Text and the opaque
-  blob in `ThoughtSignature`.
-- On the way *out* (`convertContentToMessage`): thought Parts are rebuilt as
-  their dedicated block types and placed before `tool_use`, **but only in
-  assistant messages**. Under any other role they are dropped.
+  `Part` (`Thought=true`, `Text`=reasoning, `ThoughtSignature`=signature); when
+  `Thinking` is empty and `Signature` is non-empty, `PartMetadata` records
+  `anthropic_content_block_type="thinking"` so it stays distinct from a
+  redacted block. A `RedactedThinkingBlock` becomes a thought Part with empty
+  Text and the opaque blob in `ThoughtSignature` (no `PartMetadata`).
+- On the way *out* (`convertContentToMessage` and `mergeAdjacentSameRole`):
+  thought Parts are rebuilt as their dedicated block types (empty-text signed
+  parts replay as `thinking` only when `PartMetadata` marks them as such,
+  preserving `redacted_thinking` replay for unmarked legacy data) and ordered
+  before `text`/`tool_use`, **but only in assistant messages**. Under any other
+  role they are dropped. When adjacent assistant messages are merged and the
+  later fragment supplies thinking of its own, thinking/redacted_thinking
+  blocks from earlier fragments are stripped so only the latest thinking is
+  kept at the front of the merged message; when the later fragment carries no
+  thinking (e.g. a trailing `tool_use`), the earlier thinking is retained.
 - **Why drop under user role:** Anthropic returns 400 if thinking/redacted
   blocks appear outside assistant messages. ADK's contents processor rewrites
   foreign-agent events as user-role "For context:" content and passes non-text
@@ -355,7 +364,11 @@ With caching active, Anthropic splits the prompt into `InputTokens` (un-cached
 suffix), `CacheReadInputTokens` and `CacheCreationInputTokens`.
 `PromptTokenCount` is the sum of all three (the model processed the whole
 prompt); `CachedContentTokenCount` carries the read-hit portion for cost-aware
-consumers.
+consumers. When `CacheCreationInputTokens > 0`, `convertResponse` also records
+`int64(CacheCreationInputTokens)` in
+`LLMResponse.CustomMetadata["anthropic_cache_creation_input_tokens"]`
+(`CacheCreationInputTokensMetadataKey`) so ADK v2.10.0 Telemetry reports cache
+write tokens.
 
 ### A6 - Tool input schema `Type` forced to `"object"`; default max tokens 4096
 
@@ -380,7 +393,11 @@ JSON 往返得到的独立副本上做,类型小写化不改写调用方的声�
 
 Both `FunctionCall.Args` (tool_use.input) and `FunctionResponse.Response`
 (tool_result content) go through `common.MarshalToolPayload`, so tool_use and
-tool_result stay symmetric.
+tool_result stay symmetric. `tool_result` sets `is_error=true` only for
+explicit failure shapes: a single-key `{"error": "<non-empty string>"}` map, or
+a boolean `isError: true` / `is_error: true` flag. Error tool results always
+carry non-blank text-only content (falling back to marshalled map JSON if
+blank, never media blocks) to satisfy Messages API validation.
 
 ### A9 - Trailing whitespace on a final assistant turn is trimmed
 

@@ -163,6 +163,9 @@ func TestConvertResponse(t *testing.T) {
 	if got.UsageMetadata.TotalTokenCount != 30 {
 		t.Errorf("TotalTokenCount = %d, want 30", got.UsageMetadata.TotalTokenCount)
 	}
+	if got.CustomMetadata != nil {
+		t.Errorf("CustomMetadata = %#v, want nil when cache_creation_input_tokens is absent", got.CustomMetadata)
+	}
 
 	if got.Content == nil {
 		t.Fatalf("expected Content to be populated")
@@ -229,6 +232,48 @@ func TestConvertResponseCachedUsage(t *testing.T) {
 	}
 	if want := int32(131002 + 20); got.UsageMetadata.TotalTokenCount != want {
 		t.Errorf("TotalTokenCount = %d, want %d", got.UsageMetadata.TotalTokenCount, want)
+	}
+	cacheWrite, ok := got.CustomMetadata[CacheCreationInputTokensMetadataKey].(int64)
+	if !ok || cacheWrite != 1000 {
+		t.Errorf("CustomMetadata[%q] = %#v (%T), want int64(1000)",
+			CacheCreationInputTokensMetadataKey, got.CustomMetadata[CacheCreationInputTokensMetadataKey], got.CustomMetadata[CacheCreationInputTokensMetadataKey])
+	}
+}
+
+// TestConvertResponseCachedUsage_ZeroCacheCreationOmitsCustomMetadata 验证仅有缓存命中而无缓存写入时，
+// 不会构造空的 CustomMetadata，且缓存读取与总输入口径保持不变。
+func TestConvertResponseCachedUsage_ZeroCacheCreationOmitsCustomMetadata(t *testing.T) {
+	m := &Model{}
+	raw := []byte(`{
+		"id": "msg_2",
+		"role": "assistant",
+		"content": [{"type": "text", "text": "Hello"}],
+		"usage": {
+			"input_tokens": 10,
+			"output_tokens": 5,
+			"cache_read_input_tokens": 500,
+			"cache_creation_input_tokens": 0
+		},
+		"stop_reason": "end_turn"
+	}`)
+
+	var resp anthropic.Message
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("failed to unmarshal Anthropic message fixture: %v", err)
+	}
+
+	got, err := m.convertResponse(&resp)
+	if err != nil {
+		t.Fatalf("convertResponse error: %v", err)
+	}
+	if got.UsageMetadata.PromptTokenCount != 510 {
+		t.Errorf("PromptTokenCount = %d, want 510", got.UsageMetadata.PromptTokenCount)
+	}
+	if got.UsageMetadata.CachedContentTokenCount != 500 {
+		t.Errorf("CachedContentTokenCount = %d, want 500", got.UsageMetadata.CachedContentTokenCount)
+	}
+	if got.CustomMetadata != nil {
+		t.Errorf("CustomMetadata = %#v, want nil when cache_creation_input_tokens is 0", got.CustomMetadata)
 	}
 }
 

@@ -17,7 +17,7 @@ adk-utils-go/
 ## 核心依赖
 
 - Go `1.27.3+`
-- `google.golang.org/adk/v2` `v2.9.0+`
+- `google.golang.org/adk/v2` `v2.10.0+`
 - `google.golang.org/genai` `v1.80.0+`
 - `github.com/anthropics/anthropic-sdk-go/v2` `v2.18.0+`
 - `github.com/openai/openai-go/v4` `v4.3.0+`

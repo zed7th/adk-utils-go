@@ -115,4 +115,36 @@ func TestStreamUsage_SparseDeltaKeepsStartValues(t *testing.T) {
 	if got, want := u.CandidatesTokenCount, int32(7); got != want {
 		t.Errorf("CandidatesTokenCount = %d, want %d", got, want)
 	}
+	if final.CustomMetadata != nil {
+		t.Errorf("CustomMetadata = %#v, want nil when cache_creation_input_tokens is 0", final.CustomMetadata)
+	}
+}
+
+// TestStreamUsage_CacheCreationCustomMetadata 验证流式响应中大于 0 的 cache_creation_input_tokens
+// 会以 int64 写入终态 LLMResponse.CustomMetadata，对接 ADK Telemetry。
+func TestStreamUsage_CacheCreationCustomMetadata(t *testing.T) {
+	final := streamFinalResponse(t, []string{
+		sse("message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":50,"output_tokens":0,"cache_creation_input_tokens":256,"cache_read_input_tokens":1024}}}`),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	})
+
+	u := final.UsageMetadata
+	if u == nil {
+		t.Fatalf("final response has no usage metadata")
+	}
+	if got, want := u.PromptTokenCount, int32(50+256+1024); got != want {
+		t.Errorf("PromptTokenCount = %d, want %d", got, want)
+	}
+	if got, want := u.CachedContentTokenCount, int32(1024); got != want {
+		t.Errorf("CachedContentTokenCount = %d, want %d", got, want)
+	}
+	cacheWrite, ok := final.CustomMetadata[CacheCreationInputTokensMetadataKey].(int64)
+	if !ok || cacheWrite != 256 {
+		t.Errorf("CustomMetadata[%q] = %#v (%T), want int64(256)",
+			CacheCreationInputTokensMetadataKey, final.CustomMetadata[CacheCreationInputTokensMetadataKey], final.CustomMetadata[CacheCreationInputTokensMetadataKey])
+	}
 }

@@ -9,7 +9,7 @@
 - **Module**：`github.com/zed7th/adk-utils-go`
 - **Go 版本**：`1.27.3+`
 - **核心直接依赖（仅 4 项）**：
-  - `google.golang.org/adk/v2`（`v2.9.0`）
+  - `google.golang.org/adk/v2`（`v2.10.0`）
   - `google.golang.org/genai`（`v1.80.0`）
   - `github.com/anthropics/anthropic-sdk-go/v2`（`v2.18.0`）
   - `github.com/openai/openai-go/v4`（`v4.3.0`）
