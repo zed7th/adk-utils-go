@@ -17,8 +17,8 @@ adk-utils-go/
 ## 核心依赖
 
 - Go `1.27.3+`
-- `google.golang.org/adk/v2` `v2.10.0+`
-- `google.golang.org/genai` `v1.80.0+`
+- `google.golang.org/adk/v2` `v2.11.0+`
+- `google.golang.org/genai` `v1.82.0+`
 - `github.com/anthropics/anthropic-sdk-go/v2` `v2.18.0+`
 - `github.com/openai/openai-go/v4` `v4.3.0+`
 
@@ -51,7 +51,8 @@ llmModel := genaianthropic.New(genaianthropic.Config{
 
 核心能力：
 - **思考协议形态**：支持 `adaptive`、`enabled`（classic 预算自动夹紧，以及无预算 `enabled + effort` 形态）、`between_tools` 与 `disabled`；单次请求可通过 `req.Config.ThinkingConfig` 覆盖 `effort` 或以 `ThinkingBudget=0` 显式关闭。
-- **结构化输出**：`req.Config.ResponseSchema` / `ResponseJsonSchema` 通过 SDK v2 原生 `OutputConfig.Format` 下发，可与 `OutputConfig.Effort` 共存。
+- **结构化输出**：`req.Config.ResponseSchema` / `ResponseJsonSchema` 通过 SDK v2 原生 `OutputConfig.Format` 下发，可与 `OutputConfig.Effort` 共存；自动剥离 Claude 拒绝的 JSON Schema 关键字并按字母序追加至对应节点 `description`，补齐对象 `additionalProperties: false`，对非 object 根 schema 自动执行 `result` 单属性包装与流式/非流式响应拆包。
+- **缓存与媒体边界**：默认启用 3 断点 Prompt Caching；单次请求设置 `req.Config.CacheControl.Mode == OFF` 时跳过本次断点注入避免触发缓存写计费；对 `genai v1.82.0` 新增的 `Part.*Metadata` 安全透传/忽略。
 - **历史自动修复**：双向清理孤立 `tool_use` / `tool_result`、合并相邻同角色消息、裁切尾消息尾部空白并移除空尾消息。
 
 ### 2. OpenAI Chat Completions（`genai/openai/completions`）
@@ -93,7 +94,7 @@ llmModel := genairesponses.New(genairesponses.Config{
 
 - **统一传输治理**：三适配器共享 `genai/common.HTTPOptions`（类型别名导出），支持注入共享 `*http.Client` 与可选 `MaxRetries`。对 OpenAI v4 的本机回环明文开发端点（`http://localhost` / `http://127.0.0.1`）自动附带 `WithUnsafeAllowHTTP`，远端 `https://` 保持严格校验。
 - **流式防泄漏与空流保护**：三适配器流式路径均显式 `defer stream.Close()`，并在上游返回 200 空流时显式报错，不静默产出空终态响应。
-- **只读转换与参数归一化**：工具 Schema 统一深拷贝后再标准化，避免并发写竞争；空工具参数/响应统一序列化为 `{}`，解析 `"null"` 一律返回非 `nil` 空 map。
+- **只读转换与参数归一化**：工具与结构化输出 Schema 统一深拷贝后再标准化，避免并发写竞争；OpenAI Completions 与 Responses 共享 strict schema 规范化（兼容 `["object", "null"]` / `[]string{"object", "null"}` 可空对象，不适配子集自动降级 `strict=false`）；空工具参数/响应统一序列化为 `{}`，解析 `"null"` 一律返回非 `nil` 空 map。
 - **完整上游错误诊断**：OpenAI 适配器自动为 `*openai.Error` 补齐 `RawJSON()` 响应体且保持 `errors.As[*openai.Error]` 兼容。
 
 ## 测试

@@ -198,19 +198,38 @@ pass through unchanged.
 
 ### O3 - Object schemas always get a `properties` field + lowercase types
 
-`convertToFunctionParams` runs `lowercaseTypes` (genai emits `type` in
-upper-case, e.g. `STRING`) and `ensureObjectProperties` (an `"object"` schema
-with no `properties` gets an empty one) before sending.
+`convertToFunctionParams` runs `common.LowercaseSchemaTypes` (genai emits `type`
+in upper-case, e.g. `STRING` or `["OBJECT", "NULL"]`) and
+`ensureObjectProperties` (any object schema—including nullable objects
+`["object", "null"]` / `[]string{"object", "null"}` across `properties`,
+`items`, `$defs`, `definitions`, `anyOf`, `oneOf`, `allOf`, and subschema
+`additionalProperties`—with no `properties` gets an empty one) before sending.
+Recursion only visits true subschema positions so property names (e.g. a field
+named `"type"`) and `default`/`const`/`enum` literals are never mutated.
 
 - **Why:** OpenAI / strict structured-output validators reject an `object`
   schema that lacks `properties`, and upper-case type names aren't valid JSON
   Schema.
 
-### O4 - Structured output uses `strict: true`
+### O4 - Structured output shares strict-schema normalization with Responses API
 
-When `ResponseSchema` is set, the adapter emits a `json_schema` response format
-with `Strict: true` (and a bare `json_object` format when only
-`ResponseMIMEType == "application/json"`).
+Both `genai/openai/completions` and `genai/openai/responses` delegate structured
+output (`ResponseSchema` and `ResponseJsonSchema`) to the shared
+`genai/openai/internal/strictschema` package (and fall back to bare
+`json_object` when only `ResponseMIMEType == "application/json"` is set):
+
+- Object roots that fit the OpenAI strict subset are normalized (`strict: true`,
+  `additionalProperties: false`, sorted full `required`, optional fields
+  widened to nullable, `nullable: true` converted to `["<type>", "null"]`,
+  `oneOf` rewritten to `anyOf`).
+- Nullable object types—both `[]any{"object", "null"}` / `[]any{"null", "object"}`
+  and Go-native `[]string{"object", "null"}`—are recognized as object schemas
+  via `common.IsObjectType` and receive strict normalization (aligned with
+  `google/adk-go` PR #2977).
+- Non-object roots or raw `ResponseJsonSchema` containing unsupported strict
+  keywords (`minLength`, `additionalProperties: true`, etc.) automatically fall
+  back to `strict: false` with the authored schema preserved verbatim instead of
+  emitting a 400-triggering strict payload.
 
 ### O5 - User messages take the plain-string path unless media is present
 
@@ -426,6 +445,19 @@ that is the most likely way to hit this. Observed on `claude-sonnet-4-6`.
 - **请求级 `req.Config.ThinkingConfig` 覆盖**：适配器 `Config` 作为默认值，单次请求可通过 `req.Config.ThinkingConfig` 按确定性优先级覆盖（`ThinkingBudget == 0` 显式下发 `disabled`；正数 `ThinkingBudget` 在未锁定 `adaptive`/`disabled` 时覆盖 classic 预算；`ThinkingLevel` 覆盖自适应或无预算 `enabled` 模式的 `effort`，零配置适配器上自动启用 `adaptive`）。`req.Config.ThinkingConfig == nil` 时保持适配器默认，不隐式关闭思考。
 - **边缘防御 1（无预算 `enabled` + `effort` 组合）**：当调用方配置 `ThinkingModeEnabled` 且未设 `ThinkingBudgetTokens` 但设了 `ThinkingEffort` 时，通过 `param.Override` 下发纯净 `{"type":"enabled"}`（不含 `budget_tokens`）搭配强类型 `output_config.effort`，兼容 DeepSeek 原生 Messages 等不接受 `budget_tokens` 的端点。
 - **边缘防御 2（classic `budget_tokens` 与 `max_tokens` 夹紧）**：classic `enabled` 模式下若请求级覆写了较小的 `MaxOutputTokens`（如压缩摘要 `6000` 低于适配器默认预算 `8192`），自动将预算夹紧至 `max(1024, maxTokens/2)`；若 `maxTokens <= 1024` 无法容纳合法思考预算，则本次请求省略 `thinking` 块，避免触发协议 400。
+
+### A12 - 结构化输出关键字收敛、非 object 根包装与 `genai v1.82.0` 边界（v1.7.0）
+
+- **结构化输出 JSON Schema 关键字收敛（对齐 `google/adk-go` v2.11.0 PR #2044 / commit `db196bf`）**：`buildOutputFormatSchema`（`genai/anthropic/schema.go`）将 `ResponseSchema` 与 `ResponseJsonSchema` 统一经 JSON 往返深拷贝为独立 `map[string]any`（保留 `genai.Schema` 的 `Minimum`/`Maximum`/`MinLength`/`MaxLength`/`MinItems`/`MaxItems`/`PropertyOrdering`/`Pattern`/`Title`/`Default` 等全部字段且严格只读，遵守 D2）。
+  - 保留白名单关键字（`$ref`/`$defs`/`definitions`/`type`/`anyOf`/`allOf`/`description`/`title`/`default`/`enum`/`const`/`properties`/`additionalProperties`/`required`/`items`/`minItems`(仅 0/1)/白名单 `format`[`date-time`/`time`/`date`/`duration`/`email`/`hostname`/`uri`/`ipv4`/`ipv6`/`uuid`]/`pattern`）。
+  - 无 `anyOf` 时将 `oneOf` 转为 `anyOf`；已有 `anyOf` 时将 `oneOf` 移入 `description`。
+  - 其余被 Claude 拒绝的关键字（`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`/`minLength`/`maxLength`/`nullable`/`propertyOrdering`/`maxItems`/非 0/1 `minItems`/非白名单 `format`/tuple 形式数组 `items`/`not`/`examples`/`deprecated`/`readOnly`/`writeOnly` 等）全部剥离并按字母序格式化为 `{k: v, ...}` 追加到该节点的 `description`（原有 `description` 非空时以 `\n\n` 连接）；含 `$ref` 节点仅剥离拒绝键而不追加 `description`。
+  - 仅在真正承载子 schema 的位置递归（`properties`/`$defs`/`definitions` 的值以及 `items`/`additionalProperties`/`anyOf`/`allOf`），绝不误伤属性名或 `enum`/`const`/`default` 字面量。
+  - 递归为所有 object 节点（含 `["object", "null"]` 联合类型）补齐缺失的 `properties: {}` 与 `additionalProperties: false`（若调用方已显式给出字典型子 schema `additionalProperties` 则保留）。
+- **非 object 根 schema 包装与透明拆包**：Anthropic `output_config.format` 要求根 schema 必须为 `type: "object"`。当根非 object（如数组、基础类型、根级 `anyOf`/`$ref`）时，适配器自动包装为 `{"type": "object", "properties": {"result": <schema>}, "required": ["result"], "additionalProperties": false}`，将根级 `$defs`/`definitions` 提升至外层并重写指向原根路径的内部 `$ref`；响应侧（非流式与流式）自动拆包还原 `{"result": <value>}`，且流式路径在拆包模式下暂缓发出未拆包的 partial `TextDelta`（`ThinkingDelta` 仍正常流式输出）。
+- **`genai v1.82.0` 新增字段边界（遵守 D5 跨适配器可互换）**：
+  - `Part.ImageMetadata` / `DocumentMetadata` / `SpreadsheetMetadata` / `AudioMetadata`：为 Gemini/Vertex 媒体预处理专用元信息；三个适配器均安全忽略且保持输入只读，挂在媒体 Part 上不影响正常转换，单独出现的纯元数据空 Part 安全跳过。
+  - `GenerateContentConfig.CacheControl`：区别于 `adk-go` 的严格报错拒绝，为保持 D5 跨适配器可互换与百炼 DashScope 等兼容端点稳定，OpenAI 适配器安全忽略该字段；Anthropic 适配器在 `CacheControl.Mode == genai.RequestCacheControlModeOff` 时单次跳过 `applyCacheControl` 断点注入（避免违背调用方“禁止本次请求缓存写入”的意图），其余模式（`""` / `MODE_UNSPECIFIED`）继续遵循适配器 `DisablePromptCaching` 默认策略。
 
 ### D7 - 仓库瘦身、SDK 全线升大版本与三适配器基线对齐（v1.5.0）
 

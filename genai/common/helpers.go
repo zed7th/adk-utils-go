@@ -95,27 +95,71 @@ func DeepCopySchema(params any) map[string]any {
 	return m
 }
 
+// IsObjectType 判断 JSON Schema 的 type 字段值是否表示 object 类型，
+// 同时兼容纯字符串 "object" 与 JSON Schema 2020-12 联合类型数组（[]any / []string）。
+func IsObjectType(t any) bool {
+	switch tv := t.(type) {
+	case string:
+		return tv == "object"
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok && s == "object" {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range tv {
+			if s == "object" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // LowercaseSchemaTypes 递归将 JSON Schema map 中的所有 "type" 关键字标准化为小写
-// （同时支持字符串 "STRING" 与 JSON Schema 2020-12 联合数组 ["STRING", "NULL"]）。
+// （同时支持字符串 "STRING" 与联合数组 []any / []string，如 ["STRING", "NULL"]）。
+// 仅在真正承载子 schema 的结构位置递归，避免误伤名为 "type" 的属性定义或 enum / const / default / examples 的字面量值。
 func LowercaseSchemaTypes(m map[string]any) {
-	for k, v := range m {
-		if k == "type" {
-			switch tv := v.(type) {
-			case string:
-				m[k] = strings.ToLower(tv)
-			case []any:
-				for i, item := range tv {
-					if s, ok := item.(string); ok {
-						tv[i] = strings.ToLower(s)
-					}
+	if m == nil {
+		return
+	}
+	if t, ok := m["type"]; ok {
+		switch tv := t.(type) {
+		case string:
+			m["type"] = strings.ToLower(tv)
+		case []any:
+			for i, item := range tv {
+				if s, ok := item.(string); ok {
+					tv[i] = strings.ToLower(s)
 				}
 			}
-			continue
+		case []string:
+			for i, s := range tv {
+				tv[i] = strings.ToLower(s)
+			}
 		}
-		if vMap, ok := v.(map[string]any); ok {
-			LowercaseSchemaTypes(vMap)
-		} else if vList, ok := v.([]any); ok {
-			for _, item := range vList {
+	}
+	// 具名子 schema 映射：键为属性名或定义名，值为子 schema。
+	for _, k := range []string{"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"} {
+		named, _ := m[k].(map[string]any)
+		for _, sub := range named {
+			if s, ok := sub.(map[string]any); ok {
+				LowercaseSchemaTypes(s)
+			}
+		}
+	}
+	// 直接承载单个子 schema 或子 schema 数组的关键字。
+	for _, k := range []string{
+		"items", "additionalProperties", "additionalItems", "prefixItems",
+		"contains", "propertyNames", "unevaluatedProperties", "unevaluatedItems",
+		"anyOf", "oneOf", "allOf", "not", "if", "then", "else",
+	} {
+		switch v := m[k].(type) {
+		case map[string]any:
+			LowercaseSchemaTypes(v)
+		case []any:
+			for _, item := range v {
 				if itemMap, ok := item.(map[string]any); ok {
 					LowercaseSchemaTypes(itemMap)
 				}

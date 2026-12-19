@@ -345,7 +345,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stre
 // generate sends a single request and yields one complete response.
 func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		params, err := m.buildMessageParams(req)
+		params, unwrapOutput, err := m.buildMessageParamsWithMeta(req)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -357,7 +357,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 			return
 		}
 
-		llmResp, err := m.convertResponse(resp)
+		llmResp, err := m.convertResponseWithUnwrap(resp, unwrapOutput)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -370,7 +370,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 // generateStream sends a request and yields partial responses as they arrive, then a final complete one.
 func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		params, err := m.buildMessageParams(req)
+		params, unwrapOutput, err := m.buildMessageParamsWithMeta(req)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -394,7 +394,9 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 			case anthropic.ContentBlockDeltaEvent:
 				switch deltaVariant := eventVariant.Delta.AsAny().(type) {
 				case anthropic.TextDelta:
-					if deltaVariant.Text != "" {
+					// 非 object 根结构化输出被包装在 {"result": ...} 中，流式阶段暂缓发送未拆包的文本分片，
+					// 避免向调用方暴露内部包装壳；最终在终态响应中统一拆包还原。
+					if !unwrapOutput && deltaVariant.Text != "" {
 						part := &genai.Part{Text: deltaVariant.Text}
 						llmResp := &model.LLMResponse{
 							Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}},
@@ -431,7 +433,7 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		// Build final aggregated response
-		llmResp, err := m.convertResponse(&message)
+		llmResp, err := m.convertResponseWithUnwrap(&message, unwrapOutput)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -445,6 +447,13 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 
 // buildMessageParams converts an LLMRequest into Anthropic's API format (system prompt, messages, tools, config).
 func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewParams, error) {
+	params, _, err := m.buildMessageParamsWithMeta(req)
+	return params, err
+}
+
+// buildMessageParamsWithMeta 将 LLMRequest 转换为 Anthropic Messages 请求参数，
+// 同时返回响应文本是否需要按非 object 根包装壳进行拆包。
+func (m *Model) buildMessageParamsWithMeta(req *model.LLMRequest) (anthropic.MessageNewParams, bool, error) {
 	// Default max tokens (required by Anthropic API)
 	maxTokens := int64(4096)
 	if m.maxOutputTokens > 0 {
@@ -461,7 +470,7 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 
 	// 按合并后的思考模式与协议防御规则填充强类型 Thinking / OutputConfig 字段。
 	if err := m.applyThinkingParams(&params, req, maxTokens); err != nil {
-		return anthropic.MessageNewParams{}, err
+		return anthropic.MessageNewParams{}, false, err
 	}
 
 	// Add system instruction if present
@@ -480,7 +489,7 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		for _, content := range req.Contents {
 			msg, err := m.convertContentToMessage(content)
 			if err != nil {
-				return anthropic.MessageNewParams{}, err
+				return anthropic.MessageNewParams{}, false, err
 			}
 			if msg != nil {
 				messages = append(messages, *msg)
@@ -498,21 +507,24 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 	// Apply config settings
 	// 注意：Anthropic API 2026-10-21（SDK v2）已彻底移除 temperature / top_p / top_k 采样参数，
 	// 因此这里不再映射采样参数，避免在 v2 端点触发 400。
+	unwrapOutput := false
 	if req != nil && req.Config != nil {
 		if len(req.Config.StopSequences) > 0 {
 			params.StopSequences = req.Config.StopSequences
 		}
 
-		// 结构化输出：通过 SDK v2 原生 OutputConfig.Format 透传 JSON Schema，与 Effort 共存。
-		if err := applyResponseSchema(&params, req.Config); err != nil {
-			return anthropic.MessageNewParams{}, err
+		// 结构化输出：通过 SDK v2 原生 OutputConfig.Format 透传规范化后的 JSON Schema，与 Effort 共存。
+		var err error
+		unwrapOutput, err = applyResponseSchema(&params, req.Config)
+		if err != nil {
+			return anthropic.MessageNewParams{}, false, err
 		}
 
 		// Convert tools
 		if len(req.Config.Tools) > 0 {
 			tools, err := m.convertTools(req.Config.Tools)
 			if err != nil {
-				return anthropic.MessageNewParams{}, err
+				return anthropic.MessageNewParams{}, false, err
 			}
 			params.Tools = tools
 		}
@@ -547,14 +559,17 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		}
 	}
 
-	// Prompt caching: stamp the cache_control breakpoints LAST so every
-	// section (system, tools, repaired messages) is in its final shape.
-	// See caching.go for the breakpoint strategy.
-	if !m.disablePromptCaching {
+	// Prompt caching：在所有分段最终定型后最后加盖 cache_control 断点（详见 caching.go）。
+	// 当请求显式指定 CacheControl.Mode == OFF 时，本次请求跳过断点注入以避免触发缓存写入计费，
+	// 同时保持跨适配器可互换不因 Gemini 专用字段直接报错（D5）。
+	skipCacheControl := m.disablePromptCaching ||
+		(req != nil && req.Config != nil && req.Config.CacheControl != nil &&
+			req.Config.CacheControl.Mode == genai.RequestCacheControlModeOff)
+	if !skipCacheControl {
 		applyCacheControl(&params)
 	}
 
-	return params, nil
+	return params, unwrapOutput, nil
 }
 
 // convertContentToMessage transforms a genai.Content (text, images, tool calls/results) into an Anthropic message.
@@ -668,6 +683,12 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 
 // convertResponse transforms Anthropic's response (text, tool_use blocks, usage) into the generic LLMResponse.
 func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, error) {
+	return m.convertResponseWithUnwrap(resp, false)
+}
+
+// convertResponseWithUnwrap 将 Anthropic 响应转换为通用 LLMResponse；
+// 当 unwrapOutput 为 true 时，对文本块执行非 object 根结构化输出包装壳拆包。
+func (m *Model) convertResponseWithUnwrap(resp *anthropic.Message, unwrapOutput bool) (*model.LLMResponse, error) {
 	if resp == nil || len(resp.Content) == 0 {
 		return nil, ErrNoContentInResponse
 	}
@@ -680,7 +701,11 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 	for _, block := range resp.Content {
 		switch variant := block.AsAny().(type) {
 		case anthropic.TextBlock:
-			content.Parts = append(content.Parts, &genai.Part{Text: variant.Text})
+			text := variant.Text
+			if unwrapOutput {
+				text = unwrapOutputSchemaText(text)
+			}
+			content.Parts = append(content.Parts, &genai.Part{Text: text})
 		case anthropic.ThinkingBlock:
 			// 保留 thinking 内容与签名以便下一轮工具调用回放。
 			// 当 thinking 文本为空但携带签名时，在 PartMetadata 中记录块类型，
@@ -873,29 +898,20 @@ func setMessageBlocks(msg *anthropic.MessageParam, blocks []anthropic.ContentBlo
 	}
 }
 
-// applyResponseSchema 将 genai 的结构化输出 schema 写入 Anthropic SDK v2 原生 OutputConfig.Format。
-func applyResponseSchema(params *anthropic.MessageNewParams, cfg *genai.GenerateContentConfig) error {
-	var schemaMap map[string]any
-	switch {
-	case cfg.ResponseSchema != nil:
-		var err error
-		schemaMap, err = common.ConvertGenAISchema(cfg.ResponseSchema)
-		if err != nil {
-			return fmt.Errorf("anthropic: convert response schema: %w", err)
-		}
-	case cfg.ResponseJsonSchema != nil:
-		schemaMap = common.DeepCopySchema(cfg.ResponseJsonSchema)
-		if schemaMap == nil {
-			return fmt.Errorf("anthropic: response json schema cannot be converted to a JSON schema object")
-		}
-	default:
-		return nil
+// applyResponseSchema 将 genai 的结构化输出 schema 经规范化与关键字收敛后写入
+// Anthropic SDK v2 原生 OutputConfig.Format，并返回响应侧是否需要拆包非 object 根包装壳。
+func applyResponseSchema(params *anthropic.MessageNewParams, cfg *genai.GenerateContentConfig) (bool, error) {
+	schemaMap, unwrap, err := buildOutputFormatSchema(cfg)
+	if err != nil {
+		return false, err
 	}
-	common.LowercaseSchemaTypes(schemaMap)
+	if schemaMap == nil {
+		return false, nil
+	}
 	params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
 		Schema: schemaMap,
 	}
-	return nil
+	return unwrap, nil
 }
 
 // convertStopReason maps Anthropic's stop reasons to genai.FinishReason.

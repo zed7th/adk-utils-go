@@ -22,6 +22,7 @@ import (
 	"github.com/openai/openai-go/v4/packages/param"
 	"github.com/openai/openai-go/v4/shared"
 	"github.com/zed7th/adk-utils-go/genai/common"
+	"github.com/zed7th/adk-utils-go/genai/openai/internal/strictschema"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -522,11 +523,17 @@ func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cf
 		}
 	}
 
-	// Structured output with schema
+	// 结构化输出：与 Responses API 适配器保持对称，对 object 根自动执行 strict 规范化
+	// （含 nullable object ["object", "null"]、additionalProperties: false 与全量排序 required），
+	// 非 object 根则降级为 strict=false 避免触发 OpenAI 400。
 	if cfg.ResponseSchema != nil {
 		schemaMap, err := convertSchema(cfg.ResponseSchema)
 		if err != nil {
 			return fmt.Errorf("failed to convert response schema: %w", err)
+		}
+		strict := strictschema.IsObjectSchema(schemaMap)
+		if strict {
+			strictschema.NormalizeStrictSchema(schemaMap)
 		}
 		params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
 			OfJSONSchema: &openai.ResponseFormatJSONSchemaParam{
@@ -534,7 +541,28 @@ func (m *Model) applyGenerationConfig(params *openai.ChatCompletionNewParams, cf
 					Name:        "response",
 					Description: openai.String(cfg.ResponseSchema.Description),
 					Schema:      schemaMap,
-					Strict:      openai.Bool(true),
+					Strict:      openai.Bool(strict),
+				},
+			},
+		}
+	}
+
+	// 原始 JSON Schema（ResponseJsonSchema）：复用与 Responses API 相同的 strict 判定与规范化流程
+	// （ResponseSchema 与 ResponseJsonSchema 同时存在时仍由强类型 ResponseSchema 优先）。
+	if cfg.ResponseSchema == nil && cfg.ResponseJsonSchema != nil {
+		schemaMap, strict := strictschema.ConvertFunctionParams(cfg.ResponseJsonSchema)
+		if schemaMap == nil {
+			return fmt.Errorf("response json schema cannot be converted to a JSON schema object")
+		}
+		if !strictschema.IsObjectSchema(schemaMap) {
+			strict = false
+		}
+		params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
+			OfJSONSchema: &openai.ResponseFormatJSONSchemaParam{
+				JSONSchema: openai.ResponseFormatJSONSchemaJSONSchemaParam{
+					Name:   "response",
+					Schema: schemaMap,
+					Strict: openai.Bool(strict),
 				},
 			},
 		}
@@ -841,31 +869,40 @@ func convertToFunctionParams(params any) shared.FunctionParameters {
 	return shared.FunctionParameters(m)
 }
 
-// ensureObjectProperties recursively ensures all object schemas have a properties field.
+// ensureObjectProperties 递归确保所有 object 类型节点（含 ["object", "null"] 与 []string{"object", "null"}）
+// 均携带 properties 字段；仅在真正存放子 schema 的结构位置递归，避免污染 enum / const / default 字面量。
 func ensureObjectProperties(schema map[string]any) {
 	if schema == nil {
 		return
 	}
 
-	// If type is "object" and no properties, add empty properties
-	if t, ok := schema["type"].(string); ok && t == "object" {
+	if common.IsObjectType(schema["type"]) {
 		if _, hasProps := schema["properties"]; !hasProps {
 			schema["properties"] = map[string]any{}
 		}
 	}
 
-	// Recursively process nested properties
-	if props, ok := schema["properties"].(map[string]any); ok {
-		for _, prop := range props {
-			if propMap, ok := prop.(map[string]any); ok {
-				ensureObjectProperties(propMap)
+	for _, k := range []string{"properties", "$defs", "definitions"} {
+		if named, ok := schema[k].(map[string]any); ok {
+			for _, sub := range named {
+				if subMap, ok := sub.(map[string]any); ok {
+					ensureObjectProperties(subMap)
+				}
 			}
 		}
 	}
 
-	// Process array items
-	if items, ok := schema["items"].(map[string]any); ok {
-		ensureObjectProperties(items)
+	for _, k := range []string{"items", "additionalProperties", "anyOf", "oneOf", "allOf"} {
+		switch v := schema[k].(type) {
+		case map[string]any:
+			ensureObjectProperties(v)
+		case []any:
+			for _, elem := range v {
+				if elemMap, ok := elem.(map[string]any); ok {
+					ensureObjectProperties(elemMap)
+				}
+			}
+		}
 	}
 }
 

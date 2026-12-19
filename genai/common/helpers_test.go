@@ -74,6 +74,77 @@ func TestDeepCopySchemaDoesNotMutateSource(t *testing.T) {
 	}
 }
 
+func TestIsObjectType(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want bool
+	}{
+		{"纯 object 字符串", "object", true},
+		{"纯 string 字符串", "string", false},
+		{"any 联合数组含 object", []any{"null", "object"}, true},
+		{"any 联合数组不含 object", []any{"string", "null"}, false},
+		{"string 联合数组含 object", []string{"object", "null"}, true},
+		{"string 联合数组不含 object", []string{"integer", "null"}, false},
+		{"nil 值", nil, false},
+		{"含非字符串元素的 any 数组", []any{123, "object"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsObjectType(tc.in); got != tc.want {
+				t.Errorf("IsObjectType(%#v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLowercaseSchemaTypes_PropertyNameAndLiterals(t *testing.T) {
+	schema := map[string]any{
+		"type": []string{"OBJECT", "NULL"},
+		"properties": map[string]any{
+			"type": map[string]any{"type": "STRING"},
+			"meta": map[string]any{
+				"type":    "OBJECT",
+				"default": map[string]any{"type": "KEEP_UPPER"},
+				"const":   map[string]any{"type": "KEEP_CONST"},
+				"enum":    []any{map[string]any{"type": "KEEP_ENUM"}},
+			},
+		},
+		"$defs": map[string]any{
+			"Item": map[string]any{"type": []any{"INTEGER", "NULL"}},
+		},
+	}
+
+	LowercaseSchemaTypes(schema)
+
+	rootType := schema["type"].([]string)
+	if rootType[0] != "object" || rootType[1] != "null" {
+		t.Fatalf("根联合 []string 类型未转小写: %#v", rootType)
+	}
+	props := schema["properties"].(map[string]any)
+	typeProp := props["type"].(map[string]any)
+	if typeProp["type"] != "string" {
+		t.Fatalf("名为 type 的属性内部 type 未转小写: %#v", typeProp)
+	}
+	metaProp := props["meta"].(map[string]any)
+	if metaProp["type"] != "object" {
+		t.Fatalf("meta.type 未转小写: %#v", metaProp)
+	}
+	if def := metaProp["default"].(map[string]any); def["type"] != "KEEP_UPPER" {
+		t.Fatalf("default 字面量被误改: %#v", def)
+	}
+	if c := metaProp["const"].(map[string]any); c["type"] != "KEEP_CONST" {
+		t.Fatalf("const 字面量被误改: %#v", c)
+	}
+	if enumItem := metaProp["enum"].([]any)[0].(map[string]any); enumItem["type"] != "KEEP_ENUM" {
+		t.Fatalf("enum 字面量被误改: %#v", enumItem)
+	}
+	defItem := schema["$defs"].(map[string]any)["Item"].(map[string]any)["type"].([]any)
+	if defItem[0] != "integer" || defItem[1] != "null" {
+		t.Fatalf("$defs 联合类型未转小写: %#v", defItem)
+	}
+}
+
 func TestParseToolArgs(t *testing.T) {
 	for _, raw := range []string{"", "null", "{}"} {
 		got, err := ParseToolArgs(raw)

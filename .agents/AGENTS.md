@@ -9,8 +9,8 @@
 - **Module**：`github.com/zed7th/adk-utils-go`
 - **Go 版本**：`1.27.3+`
 - **核心直接依赖（仅 4 项）**：
-  - `google.golang.org/adk/v2`（`v2.10.0`）
-  - `google.golang.org/genai`（`v1.80.0`）
+  - `google.golang.org/adk/v2`（`v2.11.0`）
+  - `google.golang.org/genai`（`v1.82.0`）
   - `github.com/anthropics/anthropic-sdk-go/v2`（`v2.18.0`）
   - `github.com/openai/openai-go/v4`（`v4.3.0`）
 
@@ -22,6 +22,7 @@ adk-utils-go/
     ├── common/                # 三适配器共享规则（HTTPOptions、MarshalToolPayload、Schema 深拷贝与标准化、工具参数解析、loopback 检测）
     ├── anthropic/             # Anthropic Messages 适配器（SDK v2，API 2026-10-21）
     └── openai/
+        ├── internal/strictschema/ # OpenAI Completions 与 Responses 共享的 strict JSON Schema 判定与规范化
         ├── completions/       # OpenAI / 兼容服务 Chat Completions 适配器（SDK v4 + Dialect）
         └── responses/         # OpenAI Responses API 无状态适配器（SDK v4）
 ```
